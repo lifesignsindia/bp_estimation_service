@@ -23,7 +23,7 @@ Checks
      an estimate outside the valid range is published as error ESTIMATE_OUT_OF_RANGE and is
      never sent under either casing
   3. flat and noisy epochs are dropped from the slot (poor_signal, not published, not counted)
-  4. the published payload keeps the legacy shape (bp block, sqi, pleth, Hb/glucose, _meta)
+  4. the published payload keeps the legacy shape (bp block, sqi, pleth, hemoglobin, estimated_glucose, _meta)
   5. a cuff beyond +-15/+-10 of the anchor rebuilds it and clears any alert
   5b. a cuff within +-15/+-10 (manual too) keeps the anchor, its baseline and the run, and
       retires the alert; an older replayed cuff cannot become the anchor
@@ -187,7 +187,8 @@ def run():
     check(p["deviceName"] == "NISO101" and p["pleth"].get("plethWave"), "deviceName mapped and the input pleth block passed through")
     check(p["bp"]["reference_sbp"] == 120 and p["bp"]["reference_dbp"] == 80, "reference in payload is the live cuff")
     check(abs(p["bp"]["estimated_sbp"] - 120) <= 25 and abs(p["bp"]["estimated_dbp"] - 80) <= 25, "estimate is cuff +- cap")
-    check(("hemoglobin" in p) and ("glucose" in p), "Hb and glucose came from the legacy engine")
+    check(("hemoglobin" in p) and ("estimated_glucose" in p) and ("glucose" not in p),
+          "Hb and glucose came from the legacy engine (glucose sent as estimated_glucose)")
     print("  sample payload:", json.dumps({k: v for k, v in p.items() if k != "pleth"})[:600])
 
     # ---- 3. flat and noisy epochs are dropped ---------------------------------------------

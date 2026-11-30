@@ -397,7 +397,7 @@ _HIDDEN_EST_KEYS = ("Estimated_sbp", "Estimated_dbp", "Estimated_map")
 # passed through exactly as received; ours are only added when the input does not have them.
 _OUTPUT_KEYS = {"status", "display", "error_code", "message", "confidence", "reading_count",
                 "alert", "sqi", "trending", "morphology_change", "window", "hemoglobin",
-                "glucose", "elapsed_seconds", "target_seconds"}
+                "estimated_glucose", "elapsed_seconds", "target_seconds"}
 
 # A displayed estimate outside this range is not published as an estimate (the backend treats any
 # value > 0 as valid and runs its alert rules on it). The cuff gate only rejects <=0 and >=400/200,
@@ -842,7 +842,7 @@ def _process_vitals(json_data):
             if hb_pred != "N/A" and hb_pred is not None:
                 cal_payload["hemoglobin"] = hb_pred
             if glu_pred != "N/A" and glu_pred is not None:
-                cal_payload["glucose"] = glu_pred
+                cal_payload["estimated_glucose"] = glu_pred
             print(f"[RT_LOG] Admission: {adm_id} | v7 CALIBRATING: cuff {c_s}/{c_d} | Hb: {hb_pred} | Glu: {glu_pred}")
             sys.stdout.flush()
             return cal_payload
@@ -936,7 +936,7 @@ def _process_vitals(json_data):
         if win["hb"] is not None:
             final_payload["hemoglobin"] = win["hb"]
         if win["glucose"] is not None:
-            final_payload["glucose"] = win["glucose"]
+            final_payload["estimated_glucose"] = win["glucose"]
         print(f"[RT_LOG] Admission: {adm_id} | v7 15-min: {sbp}/{dbp} | Hb: {win['hb']} | Glu: {win['glucose']} | {final_status}")
         sys.stdout.flush()
         return final_payload

@@ -59,7 +59,7 @@ A silence of ≥30 min discards the open slot rather than publishing it late.
   "trending": false,                  // slot median ≥15/10 off the cuff
   "morphology_change": "stable | rising | falling",   // from the slot-to-slot trend
   "window": {"start": ..., "end": ..., "good_epochs": 4, "epochs": 5, "established": true},  // new
-  "hemoglobin": 9.8, "glucose": 104,  // legacy engine, mean over the slot's GOOD epochs
+  "hemoglobin": 9.8, "estimated_glucose": 104,  // legacy engine, mean over the slot's GOOD epochs (key renamed from "glucose" 2026-11-30)
   "pleth": {"PLETH": [...]},          // the closing epoch, 120 Hz
   "message": "...",
   ...all input _meta fields passed through (patientId, facilityId, spo2, device, ...)

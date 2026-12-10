@@ -197,6 +197,32 @@ cuff become the reference), `pleth_change_sbp/dbp` (the change the alert reads, 
 cuff), `alert_direction` (`up` / `down` while a BP alert is latched). The alert message now states
 the pleth change and both cuffs instead of implying the shown value moved 15 mmHg.
 
+### Probe-shift detector (2026-12-10, SHADOW - failed its pass mark)
+
+`V7_PROBE_SHIFT` = `shadow` (default: detect and log `[V7] probe shift seen`, nothing changes) /
+`on` / `off`. A jump of the perfusion index (log PI >= 1.13 from the median of the last 3 good
+epochs; 1.13 = 95th percentile of all consecutive CIMS jumps, chosen without BP) that holds over
+the next 2 good epochs is taken as the finger moving in the probe; `on` shifts the feature anchor
+by the step. Pass mark committed before the first run (header of `test_pipeline/replay_eval_v7.py`).
+
+| criterion | shadow | on | |
+|---|---|---|---|
+| P1 stable intervals, SBP+-15 and DBP+-10 | 71.5% | 75.8% | pass |
+| P2 false alert episodes -25% | 20 | 23 | **fail** |
+| G1 real moves SBP+-15 / confirmed alerts | 45.8% / 4 | 51.4% / 3 | pass |
+| G2 held epochs <= 5% | - | 3.6% | pass |
+| C1 beats random-timing control mean by 2 | - | 75.8 vs 71.5 (seeds 62.5-76.8) | pass, but inside the seed range |
+
+Detected: 79 held shifts, 100 transient jumps in 5,626 good epochs. Not shipped as `on`.
+
+Two facts found on the way (2026-12-10):
+- NISO101 has two signal levels ~50x apart (baseline ~20k / pulse ~500 counts vs ~1M / ~50k, same
+  PI): 27 of 65 CIMS admissions switch between them, some 200+ times. v7's features are per-beat
+  normalised, so epochs in the other level than the anchor show no larger v7 change (stable
+  intervals: median |delta| 8.1 vs 7.9 mmHg, p = 0.6). The gain switching is NOT a noise source.
+- Random baseline corrections alone move stable-interval accuracy between 62.5% and 76.8% on this
+  data (65 admissions, 110 cuffs). Any difference under ~7 points on this scorecard is noise.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

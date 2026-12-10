@@ -347,6 +347,50 @@ PASSED all four pass-mark tests. Read the gain carefully:
 - It points the right way on 5 of 16 SBP moves, below a coin flip.
 - Alerts fire on 24% of stable intervals but catch only 13% of real moves, so they are anti-informative.
 
+### Cuff-history alert: "this cuff is out of line - take another" (2026-12-10, ON)
+
+When a cuff arrives, the patient's earlier cuffs alone (no pleth) predict whether the NEXT cuff will differ by ≥ 15 systolic or ≥ 10 diastolic (`cuff_history.py`, model `models/cuff_history/` ch1.0.0). Above the frozen threshold (0.509, which alerts on about 20% of cuffs) the alert works like this:
+- The cuff response carries `alert: RECHECK_CUFF` and `error_code: CUFF_RECHECK`.
+- Every published value until the next cuff carries `status: alert` and `alert: RECHECK_CUFF`, with the likely direction and value in the message.
+- The next cuff confirms the alert or not, and gets its own prediction.
+
+Rules:
+- `CHECK_CUFF` takes precedence over `RECHECK_CUFF`; `RECHECK_CUFF` supersedes the change check and the v7 alert.
+- An exact re-broadcast of the last reading is ignored.
+- A manual repeat of the same reading retires the alert.
+- A reading 1-4 mmHg off, which the pipeline treats as a duplicate for the reference, still counts as a new cuff for the history.
+- Every value carries a `cuff_history` block when the mode is not `off`.
+
+The history lives in Redis `cuffhist:<admissionId>`, with the same TTL as the reference.
+
+**Features:**
+- SBP, DBP, pulse pressure;
+- the change from the previous cuff and the minutes since it;
+- the mean and SD of earlier cuffs;
+- the cuff minus that mean;
+- the number of earlier cuffs.
+
+The model is HGB, a classifier plus ΔSBP/ΔDBP regressors, trained on 39,649 intervals (15-240 min) from 2,314 NISO206/NISO204 hospital patients in prod Mongo.
+
+**Pass mark** (pre-registered in `test_pipeline/CUFF_HISTORY_PREREG.md`), scored by `python test_pipeline/cuff_history_train.py <main checkout> [--save]`:
+
+| | alerts | precision (next cuff moved) | base rate | lift | direction right |
+|---|---|---|---|---|---|
+| NISO206, facility-held-out | 19.5% | **64.6%** | 39.2% | 1.65 | 83% |
+| "big jump since last cuff", same rate | 20.2% | 59.7% | 39.2% | 1.52 | - |
+| **NISO101 patients** (608 intervals / 75 patients, never trained on) | 17.4% | **60.4%** | 39.5% | 1.53 [1.26, 1.94] | 89% |
+| NISO101, next cuff within 4 h | 18.2% | 55.2% | 37.5% | 1.47 | 92% |
+
+Results:
+- P1 PASS: the model beats the jump rule by +4.9 pts [+3.8, +6.0].
+- P2 PASS. **Outcome: ON.**
+- On NISO101 it catches 27% of real moves.
+
+**What it is and is not:**
+- 96% of its alerts predict a return toward the patient's usual level. It flags a reading that is out of line with this patient's own history, which is either a transient or a wrong reading.
+- It does **not** foresee a new trend: 1 of 64 caught NISO101 moves went away from the patient's mean.
+- It is a recheck prompt, not a deterioration early warning.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR
@@ -426,6 +470,8 @@ next to `ref:{adm}` so pods and restarts share it.
 | `V7_CHANGE_THRESHOLD` / `V7_CHANGE_PERSIST` | 2.1 / 2 | change score needed / consecutive slots |
 | `V7_ANCHOR_MAX_SEC` / `V7_ANCHOR_MIN_LATE` | 10800 / 3 | anchor window after the cuff / good epochs that still build a late anchor |
 | `V7_RATE_CHECK` | 1 | pleth HR vs device PR (0.70-1.45x) and anchor-rate check (0 = off) |
+| `CUFF_HISTORY_ALERT` | on | cuff-history alert `RECHECK_CUFF`: `on`, `shadow` (`cuff_history` block only), `off` |
+| `CUFF_HISTORY_MODEL_DIR` | models/cuff_history | where the cuff-history model is loaded from |
 
 ## Decisions taken (2026-09-03)
 

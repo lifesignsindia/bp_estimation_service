@@ -50,3 +50,18 @@ No gap to the next cuff, no pleth, no age, no time of day.
 - **P1 and P2:** the alert ships ON (V7 `CUFF_HISTORY_ALERT=on`).
 - **P1 only:** it ships in SHADOW (logged, not shown).
 - **Otherwise:** not shipped.
+
+## Results (2026-12-10, run after this file was committed in c56280c; `python test_pipeline/cuff_history_train.py <main checkout> --save`)
+- Data: 50,089 NISO206/NISO204 hospital readings; 39,649 intervals; 2,314 patients; 32 facilities. Real-move rate 39.2%.
+- **τ = 0.5095** (patient-grouped OOF, 20% budget), frozen before the evaluation below.
+- **P1 (facility-held-out): PASS.** The model alerts on 19.5% of cuffs with precision 64.6% (lift 1.65 [1.60, 1.69]), recall 32.1%, direction 83%. JUMP-rank, at the same rate, reaches 59.7% precision; the difference is **+4.9 pts [+3.8, +6.0]**. The JUMP rule alerts on 38.1% with precision 52.3%.
+- **P2 (NISO101, 608 intervals / 75 patients): PASS.**
+  - Alerts on 17.4% of cuffs, precision 60.4% vs base 39.5%: lift **1.53 [1.26, 1.94]**.
+  - Direction right on **89%** of caught moves; recall 26.7%.
+  - Next cuff within 4 h: precision 55.2%, lift 1.47, direction 92%.
+  - JUMP-rank on NISO101: precision 50.8%.
+- **Outcome: ON.**
+- Post-hoc description, not part of the pass mark:
+  - 96% of NISO101 alerts predict a return toward the patient's earlier mean;
+  - 1 of 64 caught moves went away from it.
+  - The alert flags out-of-line readings; it does not foresee new trends.

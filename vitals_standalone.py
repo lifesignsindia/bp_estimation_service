@@ -126,14 +126,77 @@ except Exception as e:
     sys.stdout.flush()
     sys.exit(1)
 
-def _ref_write(adm_id, sbp, dbp, timestamp, check=None, trusted=None):
+def _ref_write(adm_id, sbp, dbp, timestamp, check=None, trusted=None, ch=None):
     """check: why this cuff looks wrong (None = it passed the cuff check). trusted: the newest cuff
-    that passed, dict(sbp, dbp, ts) - the cuff check measures a jump against it."""
+    that passed, dict(sbp, dbp, ts) - the cuff check measures a jump against it. ch: the cuff-history
+    prediction made when this cuff arrived (None = none / model off)."""
     _redis.setex(
         f"ref:{adm_id}",
         cfg.REDIS_REF_TTL,
-        json.dumps({"sbp": sbp, "dbp": dbp, "timestamp": timestamp, "check": check, "trusted": trusted})
+        json.dumps({"sbp": sbp, "dbp": dbp, "timestamp": timestamp, "check": check, "trusted": trusted,
+                    "ch": ch})
     )
+
+
+# ── Cuff-history alert (2026-12-10): "this cuff is unusual for this patient - take another" ───────
+# When a cuff arrives, the patient's earlier cuffs alone (no pleth) predict whether the NEXT cuff will
+# differ by >= 15 systolic or >= 10 diastolic. Above the frozen threshold (alerts on ~20% of cuffs) every
+# value until the next cuff carries alert RECHECK_CUFF with the likely direction; the next cuff confirms
+# it or not. Pre-registered (test_pipeline/CUFF_HISTORY_PREREG.md): NISO206-hospital facility-held-out
+# precision 64.6% vs 39.2% base (lift 1.65, beats "big jump since last cuff" by +4.9 pts [+3.8, +6.0]);
+# NISO101 patients, never trained on: precision 60.4% vs 39.5% (lift 1.53 [1.26, 1.94]), direction 89%.
+# What it catches: a reading out of line with the patient's own history; 96% of alerts predict a return
+# toward the patient's usual level. It does NOT foresee a new trend (1 of 64 caught moves).
+# CUFF_HISTORY_ALERT = on (default) | shadow (payload block only) | off.
+try:
+    import cuff_history as _CH
+    CH_MODE = _CH.MODE if _CH.MODE in ("off", "shadow", "on") else "shadow"
+    _ch_model = _CH.CuffHistoryModel() if CH_MODE != "off" else None
+    if _ch_model is not None:
+        print(f"[CUFF_HISTORY] model {_ch_model.version} loaded | mode={CH_MODE} | threshold={_ch_model.threshold:.3f}")
+except Exception as _e:
+    print(f"[CUFF_HISTORY] disabled: {type(_e).__name__}: {_e}")
+    CH_MODE, _ch_model = "off", None
+sys.stdout.flush()
+
+
+def _cuff_history_add(adm_id, ts_s, sbp, dbp):
+    """Append an accepted cuff to the admission's history (oldest first) -> (history, is_repeat).
+    A cuff identical to the newest stored one is not added (the model was trained on value changes)."""
+    raw = _redis.get(f"cuffhist:{adm_id}")
+    h = json.loads(raw) if raw else []
+    if h and int(h[-1][1]) == int(sbp) and int(h[-1][2]) == int(dbp):
+        return h, True
+    h.append([float(ts_s or 0), float(sbp), float(dbp)])
+    h.sort(key=lambda r: r[0])
+    h = h[-_CH.MAX_HIST:]
+    _redis.setex(f"cuffhist:{adm_id}", cfg.REDIS_REF_TTL, json.dumps(h))
+    return h, False
+
+
+def _cuff_history_predict(adm_id, ts, sbp, dbp):
+    """-> (prediction dict to store with the reference or None, is_repeat). Never raises.
+    is_repeat: the reading equals the newest stored cuff (a re-broadcast, or a manual confirmation)."""
+    if _ch_model is None or CH_MODE == "off":
+        return None, False
+    try:
+        h, repeat = _cuff_history_add(adm_id, _to_seconds(ts), sbp, dbp)
+        if repeat:                       # the same reading again: nothing new to predict from
+            return None, True
+        r = _ch_model.predict([tuple(x) for x in h])
+        if r:
+            r.update(mode=CH_MODE, cuff_sbp=int(sbp), cuff_dbp=int(dbp), n_history=len(h) - 1)
+        return r, False
+    except Exception as e:
+        print(f"[CUFF_HISTORY] adm={adm_id} prediction skipped: {type(e).__name__}: {e}")
+        return None, False
+
+
+def _cuff_history_msg(ch):
+    way = {"up": "rise", "down": "fall"}[ch["direction"]]
+    return (f"The cuff {ch['cuff_sbp']}/{ch['cuff_dbp']} is out of line with this patient's earlier cuffs: BP likely "
+            f"to {way} by >= 15/10 (about {ch['pred_sbp']}/{ch['pred_dbp']}, chance {int(round(100 * ch['p_move']))}%). "
+            f"Take a manual cuff to confirm.")
 
 
 # ── Cuff check (2026-12-10): "is this reference believable?" ─────────────────────────────────────
@@ -447,7 +510,7 @@ _HIDDEN_EST_KEYS = ("Estimated_sbp", "Estimated_dbp", "Estimated_map")
 # passed through exactly as received; ours are only added when the input does not have them.
 _OUTPUT_KEYS = {"status", "display", "error_code", "message", "confidence", "reading_count",
                 "alert", "sqi", "trending", "morphology_change", "window", "hemoglobin", "cuff_check",
-                "estimated_glucose", "elapsed_seconds", "target_seconds"}
+                "cuff_history", "estimated_glucose", "elapsed_seconds", "target_seconds"}
 
 # A displayed estimate outside this range is not published as an estimate (the backend treats any
 # value > 0 as valid and runs its alert rules on it). The cuff gate only rejects <=0 and >=400/200,
@@ -653,6 +716,16 @@ def _process_vitals(json_data):
         # monitors that re-broadcast their last NIBP (e.g. LEPU). An unchanged, non-manual
         # value now keeps the stored reference and its original timestamp.
         if not ref_changed and not _is_manual and prev_ref.get("sbp", 0) > 0:
+            # ...but a reading 1-4 mmHg off is a new measurement for the cuff history (an exact
+            # re-broadcast is not): it answers the previous prediction and makes a new one
+            _ch, _rep = _cuff_history_predict(adm_id, json_data.get("epochTime", 0), sys_val, dia_val)
+            if not _rep and CH_MODE != "off":
+                prev_ref["ch"] = _ch
+                _redis.setex(f"ref:{adm_id}", cfg.REDIS_REF_TTL, json.dumps(prev_ref))
+                if _ch:
+                    print(f"[CUFF_HISTORY] adm={adm_id} | near-repeat cuff {sys_val}/{dia_val} | p_move={_ch['p_move']} "
+                          f"alert={_ch['alert']} | {_ch['direction']} | mode={CH_MODE}")
+                    sys.stdout.flush()
             return {
                 "status": "ignored",
                 "error_code": "CUFF_DUPLICATE",
@@ -679,9 +752,16 @@ def _process_vitals(json_data):
         else:
             _trusted = {"sbp": sys_val, "dbp": dia_val, "ts": _cuff_ts}
 
+        # cuff-history prediction for the NEXT cuff (see _cuff_history_predict)
+        _ch, _ = _cuff_history_predict(adm_id, _cuff_ts, sys_val, dia_val)   # a repeat (manual confirm) -> None
+        if _ch:
+            print(f"[CUFF_HISTORY] adm={adm_id} | cuff {sys_val}/{dia_val} | p_move={_ch['p_move']} alert={_ch['alert']} "
+                  f"| {_ch['direction']} -> {_ch['pred_sbp']}/{_ch['pred_dbp']} | history {_ch['n_history']} | mode={CH_MODE}")
+            sys.stdout.flush()
+
         # Store this as the ground truth for this patient
         _ref_write(adm_id, sys_val, dia_val, _cuff_ts, check=_why if _verdict == "suspect" else None,
-                   trusted=_trusted)
+                   trusted=_trusted, ch=_ch)
         print(f"[REF]  Reference BP received | admissionId={adm_id} | SBP={sys_val} DBP={dia_val} | manual={_is_manual} changed={ref_changed}")
         sys.stdout.flush()
 
@@ -718,6 +798,16 @@ def _process_vitals(json_data):
                 "admissionId": adm_id,
                 "message": (f"Reference BP for {adm_id} updated to {sys_val}/{dia_val}, but {_why} - please re-take "
                             f"a manual cuff to confirm. Estimates carry the CHECK_CUFF alert until then.")
+            }
+        if _ch and _ch["alert"] and CH_MODE == "on":
+            return {
+                "status": "ignored",
+                "error_code": "CUFF_RECHECK",
+                "alert": "RECHECK_CUFF",
+                "admissionId": adm_id,
+                "cuff_history": _ch,
+                "message": (f"Reference BP for {adm_id} updated to {sys_val}/{dia_val}. " + _cuff_history_msg(_ch) +
+                            " Estimates carry the RECHECK_CUFF alert until the next cuff.")
             }
         return {
             "status": "ignored",
@@ -986,6 +1076,9 @@ def _process_vitals(json_data):
         a_dir = {1: "up", -1: "down"}.get(win.get("alert_dir"))
         # cuff check: a suspect reference puts CHECK_CUFF on every value until a cuff confirms it
         cuff_why = patient_ref.get("check") if CUFF_CHECK else None
+        # cuff-history alert: made when the current cuff arrived, held until the next cuff
+        ch = patient_ref.get("ch") if CH_MODE != "off" else None
+        ch_on = bool(ch) and bool(ch.get("alert")) and CH_MODE == "on"
 
         if cuff_why:
             if alert_str:
@@ -995,6 +1088,14 @@ def _process_vitals(json_data):
             final_msg = (f"Please re-take a manual cuff: the reference {ref_sbp_i}/{ref_dbp_i} looks wrong "
                          f"({cuff_why}). The estimate {sbp}/{dbp} is relative to it.")
             print(f"[ALERT] adm={adm_id} | CHECK_CUFF | {cuff_why}")
+            sys.stdout.flush()
+        elif ch_on:
+            if alert_str:
+                print(f"[ALERT] adm={adm_id} | {alert_str} superseded by RECHECK_CUFF")
+            alert_str = "RECHECK_CUFF"
+            final_status = "alert"
+            final_msg = _cuff_history_msg(ch) + f" (estimate {sbp}/{dbp}; held until the next cuff)"
+            print(f"[ALERT] adm={adm_id} | RECHECK_CUFF | p_move={ch['p_move']} {ch['direction']}")
             sys.stdout.flush()
         elif chg_live and alert_str:
             final_status = "alert"
@@ -1053,6 +1154,10 @@ def _process_vitals(json_data):
         if cuff_why:
             final_payload["cuff_check"] = {"suspect": True, "reason": cuff_why,
                                            "reference_sbp": ref_sbp_i, "reference_dbp": ref_dbp_i}
+        if ch:
+            final_payload["cuff_history"] = {k: ch.get(k) for k in (
+                "alert", "p_move", "threshold", "direction", "pred_sbp", "pred_dbp", "cuff_sbp", "cuff_dbp",
+                "n_history", "mode")}
         if chg:
             final_payload["change_check"] = {
                 "suspected": chg["suspected"], "direction": chg["direction"], "score": chg["score"],

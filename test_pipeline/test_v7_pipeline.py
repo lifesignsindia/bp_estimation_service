@@ -87,8 +87,8 @@ def good_epochs(n_needed=40):
     return picked
 
 
-def cuff(sbp, dbp, ts, manual=False):
-    m = {"admissionId": ADM, "facilityId": FAC, "epochTime": int(ts * 1000),
+def cuff(sbp, dbp, ts, manual=False, adm=ADM):
+    m = {"admissionId": adm, "facilityId": FAC, "epochTime": int(ts * 1000),
          "device": {"deviceName": "NISO206", "deviceType": "BP"},
          "bp": {"BPSYS": sbp, "BPDIA": dbp, "BP_ERROR": 0}}
     if manual:
@@ -110,8 +110,8 @@ def _pleth_hr(samples):
     return _HR[k]
 
 
-def epoch(samples, ts, pr=None):
-    return {"admissionId": ADM, "facilityId": FAC, "patientId": "P1", "patientName": "Test",
+def epoch(samples, ts, pr=None, adm=ADM):
+    return {"admissionId": adm, "facilityId": FAC, "patientId": "P1", "patientName": "Test",
             "epochTime": int(ts * 1000), "seqNum": 1, "seqPart": 1,
             "device": {"deviceName": "NISO101", "deviceType": "BP_SPO2"},
             "spo2": {"SPO2": 98, "PR_ALL": [pr if pr is not None else _pleth_hr(samples)] * 10},
@@ -134,6 +134,7 @@ def run():
 
     VS.v7_engine.reset(ADM)
     VS._redis.flushall()
+    VS.CH_MODE = "off"                      # sections 1-15 run without the cuff-history alert; 16 tests it
     # epochTime must be within a day of the wall clock or the pipeline falls back to time.time()
     import time as _time
     _now = _time.time()
@@ -732,6 +733,60 @@ def run():
     r = VS.process_vitals(epoch(eps[5], T15 + 99999, pr=int(_pleth_hr(eps[5]) * 1.67)))
     check(r["status"] == "poor_signal" and r["error_code"] == "RATE_MISMATCH",
           "pipeline: a NISO101 packet whose PR disagrees with its pleth HR -> poor_signal RATE_MISMATCH")
+
+    # ---- 16. cuff-history alert: an out-of-line cuff -> RECHECK_CUFF until the next cuff ----------
+    A16 = "ADM_TEST_CH"
+    check(VS._ch_model is not None and VS._ch_model.version == "ch1.0.0", "cuff-history model ch1.0.0 loaded")
+    VS.CH_MODE = "on"
+    th = t + 3600
+    rs = [VS.process_vitals(cuff(s_, d_, th + i * 3600, adm=A16))
+          for i, (s_, d_) in enumerate([(120, 75), (123, 76), (120, 77), (123, 75), (120, 76), (123, 77)])]
+    check(all(r["status"] == "ignored" and r.get("alert") != "RECHECK_CUFF" for r in rs),
+          "a steady run of cuffs (~120/75) raises no RECHECK_CUFF")
+    th += 6 * 3600
+    r = VS.process_vitals(cuff(158, 92, th, adm=A16))
+    ch = VS._ref_read(A16)["ch"]
+    check(r.get("alert") == "RECHECK_CUFF" and r["error_code"] == "CUFF_RECHECK" and ch["alert"]
+          and ch["direction"] == "down" and ch["n_history"] == 6 and "158/92" in r["message"],
+          "158/92 after six cuffs near 120/75 -> RECHECK_CUFF, likely down, on the cuff response")
+    outs = []
+    for i in range(30):
+        th += 180
+        outs.append(VS.process_vitals(epoch(eps[i % len(eps)], th, adm=A16)))
+    pub = [o for o in outs if o["status"] in ("success", "alert")]
+    check(bool(pub) and all(o["alert"] == "RECHECK_CUFF" and o["status"] == "alert" and o["cuff_history"]["alert"]
+                            and "Take a manual cuff" in o["message"] for o in pub),
+          "every value published until the next cuff carries RECHECK_CUFF")
+    th += 30
+    r = VS.process_vitals(cuff(158, 92, th, adm=A16))
+    check(r["error_code"] == "CUFF_DUPLICATE" and VS._ref_read(A16)["ch"]["alert"],
+          "a monitor re-broadcasting the same 158/92 does not retire the alert")
+    th += 30
+    r = VS.process_vitals(cuff(158, 92, th, manual=True, adm=A16))
+    check(VS._ref_read(A16)["ch"] is None and r.get("alert") != "RECHECK_CUFF",
+          "the same reading repeated (a confirming manual cuff) retires the alert")
+    th += 3600
+    r = VS.process_vitals(cuff(124, 77, th, adm=A16))
+    outs = []
+    for i in range(30):
+        th += 180
+        outs.append(VS.process_vitals(epoch(eps[i % len(eps)], th, adm=A16)))
+    pub = [o for o in outs if o["status"] in ("success", "alert")]
+    check(r.get("alert") != "RECHECK_CUFF" and bool(pub) and not any(o["alert"] == "RECHECK_CUFF" for o in pub)
+          and all("cuff_history" in o and not o["cuff_history"]["alert"] for o in pub),
+          "a next cuff back at 124/77 clears the alert (cuff_history block still reported)")
+    VS.CH_MODE = "shadow"
+    th += 3600
+    r = VS.process_vitals(cuff(170, 98, th, adm=A16))
+    outs = []
+    for i in range(30):
+        th += 180
+        outs.append(VS.process_vitals(epoch(eps[i % len(eps)], th, adm=A16)))
+    pub = [o for o in outs if o["status"] in ("success", "alert")]
+    check(r.get("alert") != "RECHECK_CUFF" and VS._ref_read(A16)["ch"]["alert"] and bool(pub)
+          and not any(o["alert"] == "RECHECK_CUFF" for o in pub) and all(o["cuff_history"]["mode"] == "shadow" for o in pub),
+          "shadow: the prediction is stored and reported in cuff_history but never shown as an alert")
+    VS.CH_MODE = "off"
 
     print("\n%d checks failed" % len(fails) if fails else "\nALL CHECKS PASSED")
     return 1 if fails else 0

@@ -1,0 +1,49 @@
+{
+ "version": "ch1.0.0",
+ "features": [
+  "sbp",
+  "dbp",
+  "pp",
+  "d_prev_s",
+  "d_prev_d",
+  "min_since_prev",
+  "mean_prev_s",
+  "mean_prev_d",
+  "sd_prev_s",
+  "dev_s",
+  "dev_d",
+  "n_prev"
+ ],
+ "threshold": 0.5094916565942851,
+ "budget": 0.2,
+ "hyperparams": {
+  "max_iter": 300,
+  "learning_rate": 0.06,
+  "max_depth": 4,
+  "l2_regularization": 2.0,
+  "random_state": 0
+ },
+ "trained_on": "NISO206/NISO204 hospital cuffs, 39649 intervals, 2314 patients",
+ "prereg": "test_pipeline/CUFF_HISTORY_PREREG.md",
+ "outcome": "on",
+ "p1": {
+  "prec": 0.646227638060669,
+  "lift": 1.6487953424367736,
+  "jump_rank_prec": 0.5973473473473474,
+  "diff_ci": [
+   0.03751185939179475,
+   0.05962568143433544
+  ],
+  "passed": true
+ },
+ "p2": {
+  "prec": 0.6037735849056604,
+  "lift": 1.5295597484276728,
+  "lift_ci": [
+   1.2648069795973522,
+   1.9396879808261323
+  ],
+  "dir_ok": 0.890625,
+  "passed": true
+ }
+}

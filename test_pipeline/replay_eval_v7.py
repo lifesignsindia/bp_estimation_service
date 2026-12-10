@@ -20,6 +20,17 @@ HOLD (the newest cuff carried forward) is scored on the same slots.
 
 The capture only shows a cuff when the live reference CHANGES, so a repeated identical cuff is
 invisible and the first cuff of each capture is approximate.
+
+PROBE-SHIFT PASS MARK - written and committed BEFORE the first V7_PROBE_SHIFT=on run (2026-12-10).
+Baseline = this branch with PROBE_SHIFT=shadow (identical display / alerts to "off").
+    P1  stable intervals, all slots, SBP+-15 AND DBP+-10: +3 points or more
+    P2  false alert episodes: down by 25% or more
+    G1  real moves, all slots, SBP+-15: not worse by more than 3 points; confirmed alerts not fewer by more than 1
+    G2  epochs held out while a step is judged: <= 5% of good scored epochs
+    C1  random control (--ps-random: the same number of corrections at random epochs, 5 seeds):
+        the detector beats the control mean on P1 by >= 2 points
+    PASS = all five. Otherwise the detector ships in SHADOW only (logged, nothing corrected).
+The threshold (PROBE_SHIFT_T = 1.13) was set from the jump distribution alone, without BP.
 """
 import os
 import sys
@@ -107,6 +118,9 @@ def _cached(x, fs_in=200.0):
 E.V.features_from_epoch = _cached
 
 
+PS_EVENTS = collections.Counter()
+
+
 def replay(eng, adm, rows, cuffs):
     eng.reset(adm)
     pubs, ci = [], -1
@@ -118,6 +132,9 @@ def replay(eng, adm, rows, cuffs):
             ref_ts, (ref_s, ref_d) = cuffs[ci]
         _CUR[0] = (adm, r["ts"])
         res = eng.score_epoch(adm, r["pleth"], fs=FS, ts=r["ts"], ref_sbp=ref_s, ref_dbp=ref_d, ref_ts=ref_ts)
+        if res.get("good"):
+            PS_EVENTS["good"] += 1
+        PS_EVENTS[res.get("probe_shift") or "none"] += 1
         w = res["window"]
         if w is not None and ci >= 0:
             pubs.append(dict(ts=r["ts"], sbp=w["sbp"], dbp=w["dbp"], sbp_raw=w["sbp_raw"], dbp_raw=w["dbp_raw"],
@@ -219,6 +236,34 @@ def report(c, label=""):
     return "\n".join(out)
 
 
+def random_probe_shift(p, seed):
+    """Control: open a 'probe shift' at random good epochs with probability p and always confirm it
+    PS_POST epochs later, applying exactly the same anchor correction as the detector."""
+    rng = np.random.RandomState(seed)
+
+    def _rand(self, s, fvi, q, ts):
+        pre = s.get("ps_pre") or []
+        row = [0.0, [float(v) for v in fvi], ts]
+        pend = s.get("ps_pend")
+        if pend:
+            pend["post"].append(row)
+            if len(pend["post"]) < E.PS_POST:
+                return "pending"
+            s["ps_pend"] = None
+            step = np.median(np.asarray([x[1] for x in pend["post"]], float), 0) - np.asarray(pend["pre_f"], float)
+            s["anchor_f"] = [float(v) for v in np.asarray(s["anchor_f"], float) + step]
+            s["ps_n"] = s.get("ps_n", 0) + 1
+            s["ps_pre"] = pend["post"][-E.PS_PRE:]
+            return "confirmed"
+        if len(pre) >= E.PS_PRE and rng.rand() < p:
+            s["ps_pend"] = dict(pre_pi=0.0, dir=1, post=[row],
+                                pre_f=[float(v) for v in np.median(np.asarray([x[1] for x in pre], float), 0)])
+            return "pending"
+        s["ps_pre"] = (pre + [row])[-E.PS_PRE:]
+        return None
+    E.V7Engine._probe_shift = _rand
+
+
 def apply_sets(sets):
     for kv in sets or []:
         k, v = kv.split("=", 1)
@@ -232,6 +277,7 @@ def main():
     ap.add_argument("--set", nargs="*", help="override v7_engine globals, e.g. SMOOTH=0 N_ANCHOR=5")
     ap.add_argument("--cache", default=os.path.join(_REPO, "test_pipeline", "out", "replay_feat_cache.pkl"))
     ap.add_argument("--label", default="")
+    ap.add_argument("--ps-random", default="", help="P:SEED - random-timing control for the probe-shift detector")
     a = ap.parse_args()
     if os.path.exists(a.cache):
         _CACHE.update(pickle.load(open(a.cache, "rb")))
@@ -239,10 +285,16 @@ def main():
     n_ep = sum(len(v) for v in pats.values())
     print("[eval] %d admissions, %d epochs, %d cuffs" % (len(pats), n_ep, sum(len(cuffs_of(v)) for v in pats.values())))
     apply_sets(a.set)
+    if a.ps_random:
+        pr, sd = a.ps_random.split(":")
+        E.PROBE_SHIFT = "on"
+        random_probe_shift(float(pr), int(sd))
     import io, contextlib
     with contextlib.redirect_stdout(io.StringIO()):
         c = score(pats)
     print(report(c, a.label or " ".join(a.set or ["current settings"])))
+    print("  probe shift: good epochs %d | pending (held when on) %d | confirmed %d | transient %d" % (
+        PS_EVENTS["good"], PS_EVENTS["pending"], PS_EVENTS["confirmed"], PS_EVENTS["transient"]))
     os.makedirs(os.path.dirname(a.cache), exist_ok=True)
     pickle.dump(_CACHE, open(a.cache, "wb"))
     return 0

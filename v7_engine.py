@@ -99,6 +99,17 @@ ALERT_BASIS   = os.getenv("V7_ALERT_BASIS", "raw").strip().lower()
 # had just answered re-raised the same alert two slots (30 min) later. A cuff that re-anchors
 # zeroes it anyway. V7_ALERT_REZERO=0 restores "always measured from the anchor".
 ALERT_REZERO  = os.getenv("V7_ALERT_REZERO", "1").strip().lower() not in ("0", "false", "no", "off", "")
+# Probe-shift detector (2026-12-10). A finger that moves in the probe changes the contact pressure:
+# the perfusion index (pulse / baseline light) jumps and the pulse SHAPE changes with it, which the
+# delta model would read as a BP change. A jump of |log PI| >= PROBE_SHIFT_T against the median of
+# the last PS_PRE good epochs that HOLDS over the next PS_POST good epochs is a probe shift; "on"
+# shifts the feature anchor by the step (median after - median before), so the step itself is not
+# read as BP and later changes still are. The epoch that opens a candidate step is held out of the
+# slot while it is judged. T = 1.13 is the 95th percentile of that jump over all consecutive good
+# CIMS NISO101 epochs (chosen without looking at BP). off | shadow (detect + log only) | on.
+PROBE_SHIFT   = os.getenv("V7_PROBE_SHIFT", "shadow").strip().lower()
+PROBE_SHIFT_T = float(os.getenv("V7_PROBE_SHIFT_T", "1.13"))
+PS_PRE, PS_POST, PS_GAP = 3, 2, 1200
 TREND_HIST    = 5                                             # slots kept for the trend field
 
 _CORE = ["aix", "ri", "ipa", "dvp_time", "stiffness_idx"]     # all-NaN together <=> no notch
@@ -127,6 +138,8 @@ def _fresh_state():
         cuffs_seen=[],                # systolic of earlier cuffs (mean-reversion opinion)
         azero=[0.0, 0.0],             # pleth change [sbp, dbp] already believed at the newest cuff
         alert_dir=0,                  # +1 / -1: direction of the latched alert
+        ps_pre=[], ps_pend=None,      # probe shift: last good epochs [log PI, features, ts]; open candidate
+        ps_n=0,                       # confirmed probe shifts since the anchor
     )
 
 
@@ -247,6 +260,7 @@ class V7Engine(object):
             alert=s["alert"], alert_new=alert_new, run=s["run"],
             alert_dir=(s.get("alert_dir") or None) if s["alert"] else None,
             chg_sbp=round(chg_s, 1), chg_dbp=round(chg_d, 1), last_cuff=s.get("last_cuff"),
+            probe_shifts=s.get("ps_n", 0),
             change=self._change(s, vals),
         )
 
@@ -364,7 +378,8 @@ class V7Engine(object):
                              anchor_f=None, buf=[], run=0, hot_run=0,
                              win=[], win_key=None, win_epochs=0, win_first_ts=None,
                              last_value=None, hist=[], cal_key=None, early_done=False,
-                             ema=None, cbuf=[], cbase=None, azero=[0.0, 0.0], alert_dir=0)
+                             ema=None, cbuf=[], cbase=None, azero=[0.0, 0.0], alert_dir=0,
+                             ps_pre=[], ps_pend=None, ps_n=0)
                     print("[V7] new anchor cuff for %s: %s/%s (ref id %s)" % (adm, ref_sbp, ref_dbp, rid))
                 else:
                     # inside the range: keep the anchor, its baseline, the open slot and the run;
@@ -418,6 +433,7 @@ class V7Engine(object):
 
         if s["anchor_f"] is None:
             if good:
+                self._ps_note(s, fvi, q, ts)
                 s["buf"].append([float(v) for v in fvi])
                 s.setdefault("cbuf", []).append(C.pick(f, V.NAMES))
                 if len(s["buf"]) >= N_ANCHOR:
@@ -430,6 +446,13 @@ class V7Engine(object):
             out["calibrating"] = "%d/%d" % (len(s["buf"]), N_ANCHOR) if s["anchor_f"] is None else "%d/%d" % (N_ANCHOR, N_ANCHOR)
             self._maybe_cal(s, out, ts)
             return self._finish(adm, s, out, ts)
+
+        # ---- probe shift: a held jump in perfusion index moves the feature anchor ------------
+        held = False
+        if good and PROBE_SHIFT in ("shadow", "on"):
+            ev = self._probe_shift(s, fvi, q, ts)
+            out["probe_shift"] = ev
+            held = (ev == "pending" and PROBE_SHIFT == "on")
 
         # ---- score against the anchor -------------------------------------------------------
         dd = fvi - np.asarray(s["anchor_f"], float)
@@ -447,7 +470,7 @@ class V7Engine(object):
             out["window"] = self._finalise_window(s)
             s["win_key"], s["win_first_ts"] = key, ts
         s["win_epochs"] += 1
-        if good:
+        if good and not held:
             # unrounded, so the slot median is bit-identical to the dashboard runtime's
             s["win"].append([sbp, dbp, hb, glu, C.pick(f, V.NAMES)])
             e = s.get("ema")
@@ -467,6 +490,60 @@ class V7Engine(object):
         else:
             out["state"] = "accumulating"
         return self._finish(adm, s, out, ts)
+
+    @staticmethod
+    def _lpi(q):
+        try:
+            pi = float(q[2])
+        except Exception:
+            return None
+        return float(np.log(pi)) if np.isfinite(pi) and pi > 0 else None
+
+    def _ps_note(self, s, fvi, q, ts):
+        """Add a good epoch to the probe-shift history (used while the anchor is being built)."""
+        lpi = self._lpi(q)
+        if lpi is not None:
+            s["ps_pre"] = (s.get("ps_pre", []) + [[lpi, [float(v) for v in fvi], ts]])[-PS_PRE:]
+
+    def _probe_shift(self, s, fvi, q, ts):
+        """One good scored epoch through the probe-shift detector. Returns None, "pending" (this
+        epoch opens or continues a candidate step), "confirmed" (the step held: in "on" mode the
+        anchor features were shifted by it) or "transient" (the jump did not hold)."""
+        lpi = self._lpi(q)
+        if lpi is None:
+            return None
+        pre = s.get("ps_pre") or []
+        if pre and ts - pre[-1][2] > PS_GAP:
+            pre, s["ps_pend"] = [], None          # long silence: start the history again
+        row = [lpi, [float(v) for v in fvi], ts]
+        pend = s.get("ps_pend")
+        if pend:
+            pend["post"].append(row)
+            if len(pend["post"]) < PS_POST:
+                return "pending"
+            s["ps_pend"] = None
+            post = pend["post"]
+            jump = float(np.median([p[0] for p in post])) - pend["pre_pi"]
+            if np.sign(jump) == pend["dir"] and abs(jump) >= PROBE_SHIFT_T:
+                step = np.median(np.asarray([p[1] for p in post], float), 0) - np.asarray(pend["pre_f"], float)
+                if PROBE_SHIFT == "on":
+                    s["anchor_f"] = [float(v) for v in np.asarray(s["anchor_f"], float) + step]
+                s["ps_n"] = s.get("ps_n", 0) + 1
+                s["ps_pre"] = post[-PS_PRE:]
+                print("[V7] probe shift %s: log PI %+.2f held over %d epochs (%s)"
+                      % ("CORRECTED" if PROBE_SHIFT == "on" else "seen", jump, PS_POST, PROBE_SHIFT))
+                sys.stdout.flush()
+                return "confirmed"
+            s["ps_pre"] = (pre + post)[-PS_PRE:]
+            return "transient"
+        if len(pre) >= PS_PRE:
+            pre_pi = float(np.median([p[0] for p in pre]))
+            if abs(lpi - pre_pi) >= PROBE_SHIFT_T:
+                s["ps_pend"] = dict(pre_pi=pre_pi, dir=int(np.sign(lpi - pre_pi)), post=[row],
+                                    pre_f=[float(v) for v in np.median(np.asarray([p[1] for p in pre], float), 0)])
+                return "pending"
+        s["ps_pre"] = (pre + [row])[-PS_PRE:]
+        return None
 
     @staticmethod
     def _maybe_early(s):

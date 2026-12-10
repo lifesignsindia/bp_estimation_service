@@ -15,7 +15,10 @@ sys.path.insert(0, _HERE); sys.path.insert(0, os.path.dirname(_HERE))
 os.chdir(os.path.dirname(_HERE))
 import replay_eval_v7 as R
 E = R.E
-base_cache = pickle.load(open("test_pipeline/out/replay_feat_cache.pkl", "rb"))
+# the cache file is per feature version: features from another bpv4 version would be fed to a model
+# trained on this one without any error
+_CP = "test_pipeline/out/replay_feat_cache_%s.pkl" % E.V.FEATURE_VERSION
+base_cache = pickle.load(open(_CP, "rb")) if os.path.exists(_CP) else {}
 pats = R.load_patients("ebp_dashboard/pleth_capture/**/*.jsonl*")
 DEFAULTS = {k: getattr(E, k) for k in ("SMOOTH_SHRINK", "SMOOTH_ALPHA", "PROBE_SHIFT", "ALERT_REZERO", "N_ANCHOR", "SMOOTH")}
 

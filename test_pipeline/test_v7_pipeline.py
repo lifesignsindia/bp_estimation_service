@@ -96,11 +96,25 @@ def cuff(sbp, dbp, ts, manual=False):
     return m
 
 
-def epoch(samples, ts):
+_HR = {}
+
+
+def _pleth_hr(samples):
+    """The epoch's own pleth heart rate, so the device PR in a test packet agrees with its waveform
+    (v7's sample-rate check compares the two); 72 when the epoch has no features."""
+    k = hash(tuple(samples[:50])) ^ len(samples)
+    if k not in _HR:
+        f, _ = V.features_from_epoch(np.asarray(samples, float), fs_in=200.0) if len(samples) >= 1200 else (None, None)
+        hr = f[V.NAMES.index("hr")] if f is not None else np.nan
+        _HR[k] = int(round(hr)) if np.isfinite(hr) else 72
+    return _HR[k]
+
+
+def epoch(samples, ts, pr=None):
     return {"admissionId": ADM, "facilityId": FAC, "patientId": "P1", "patientName": "Test",
             "epochTime": int(ts * 1000), "seqNum": 1, "seqPart": 1,
             "device": {"deviceName": "NISO101", "deviceType": "BP_SPO2"},
-            "spo2": {"SPO2": 98, "PR_ALL": [72] * 10},
+            "spo2": {"SPO2": 98, "PR_ALL": [pr if pr is not None else _pleth_hr(samples)] * 10},
             "pleth": {"plethWave": list(samples)}}
 
 
@@ -629,6 +643,95 @@ def run():
         check(pr(st) == [0.0, 0.0], "patient prior needs at least 2 cuffs")
     finally:
         E7.PATIENT_PRIOR = 0.0
+
+    # ---- 15. engine fixes (2026-12-10): anchor window, silence, breach chain, model stamp, rate check
+    T15 = 1791000000.0
+    flat = [500.0] * 3600
+    eng = E7.V7Engine(_DS())
+    tt = T15
+    for i in range(2):                          # 2 good epochs, then an hour of flat signal
+        tt += 180
+        eng.score_epoch("AW", eps[i], 200.0, tt, 120, 80, T15)
+    while tt < T15 + E7.ANCHOR_MAX_SEC + 400:
+        tt += 180
+        r = eng.score_epoch("AW", flat, 200.0, tt, 120, 80, T15)
+    tt += 180
+    r = eng.score_epoch("AW", eps[3], 200.0, tt, 120, 80, T15)
+    st = eng.load_state("AW")
+    check(st["anchor_fail"] and st["anchor_f"] is None and r["state"] == "no anchor",
+          "anchor window: 2 good epochs in the hour after the cuff -> no anchor until the next cuff")
+    tt += 180
+    eng.score_epoch("AW", eps[4], 200.0, tt, 130, 85, tt - 10)
+    st = eng.load_state("AW")
+    check(not st["anchor_fail"] and st["anchor_s"] == 130.0, "a new cuff re-opens the anchor window")
+
+    eng = E7.V7Engine(_DS()); tt = T15
+    for i in range(3):
+        tt += 180
+        eng.score_epoch("AL", eps[i], 200.0, tt, 120, 80, T15)
+    while tt < T15 + E7.ANCHOR_MAX_SEC + 400:
+        tt += 180
+        eng.score_epoch("AL", flat, 200.0, tt, 120, 80, T15)
+    tt += 180
+    r = eng.score_epoch("AL", eps[4], 200.0, tt, 120, 80, T15)
+    st = eng.load_state("AL")
+    check(st["anchor_f"] is not None and r["state"] == "calibrating",
+          "anchor window: 3 good epochs before the hour ran out -> anchor built from those 3")
+
+    eng = E7.V7Engine(_DS()); tt = T15
+    for i in range(9):                          # anchor + an open slot
+        tt += 180
+        eng.score_epoch("SI", eps[i], 200.0, tt, 120, 80, T15)
+    st = eng.load_state("SI")
+    k_open = st["win_key"]
+    for _ in range(40):                          # 2 h of flat packets
+        tt += 180
+        eng.score_epoch("SI", flat, 200.0, tt, 120, 80, T15)
+    tt += 180
+    r = eng.score_epoch("SI", eps[10], 200.0, tt, 120, 80, T15)
+    check(k_open is not None and r["window"] is None and eng.load_state("SI")["win_key"] != k_open,
+          "silence: an open slot followed by 2 h of flat packets is discarded, not published late")
+
+    s15 = E7._fresh_state(); s15.update(anchor_s=120.0, anchor_d=80.0, hot_run=1, run=3, win=[], win_epochs=4, win_key=5)
+    eng._finalise_window(s15)
+    check(s15["hot_run"] == 0, "a dropped slot (too few good epochs) breaks the consecutive-breach chain")
+
+    eng = E7.V7Engine(_DS()); tt = T15
+    for i in range(9):
+        tt += 180
+        eng.score_epoch("SK", eps[i], 200.0, tt, 120, 80, T15)
+    st = eng.load_state("SK"); st["hot_run"] = 1; eng.save_state("SK", st)
+    tt = (int(tt) // E7.WINDOW_SEC + 3) * E7.WINDOW_SEC + 10      # two wall-clock slots with no epoch
+    eng.score_epoch("SK", eps[10], 200.0, tt, 120, 80, T15)
+    check(eng.load_state("SK")["hot_run"] == 0, "skipped wall-clock slots break the consecutive-breach chain")
+
+    ds = _DS(); eng = E7.V7Engine(ds); tt = T15
+    for i in range(8):
+        tt += 180
+        eng.score_epoch("MS", eps[i], 200.0, tt, 120, 80, T15)
+    raw = json.loads(ds.d["v7:MS"]); raw["model_id"] = "v7.0.0|bpv4.0|16"; ds.d["v7:MS"] = json.dumps(raw)
+    st = eng.load_state("MS")
+    check(st["anchor_f"] is None and st["anchor_s"] == 120.0 and st["model_id"] == eng.model_id,
+          "state from another model/feature version: anchor rebuilt, cuff kept")
+
+    eng = E7.V7Engine(_DS()); tt = T15
+    for i in range(7):
+        tt += 180
+        eng.score_epoch("RC", eps[i], 200.0, tt, 120, 80, T15, pr=_pleth_hr(eps[i]))
+    tt += 180
+    hr8 = _pleth_hr(eps[8])
+    r = eng.score_epoch("RC", eps[8], 200.0, tt, 120, 80, T15, pr=hr8 / 1.67)
+    check(r["quality"] == "RATE_MISMATCH" and not r["good"],
+          "rate check: pleth HR 1.67x the device PR (120 Hz read as 200 Hz) -> epoch not scored")
+    tt += 180
+    r = eng.score_epoch("RC", eps[8], 200.0, tt, 120, 80, T15, pr=hr8)
+    check(r["quality"] == "GOOD", "rate check: pleth HR matching the device PR -> scored")
+    tt += 180
+    r = eng.score_epoch("RC", eps[9], 120.0, tt, 120, 80, T15)
+    check(r["quality"] == "RATE_MISMATCH", "rate check: an epoch at a different rate from the anchor's -> not scored")
+    r = VS.process_vitals(epoch(eps[5], T15 + 99999, pr=int(_pleth_hr(eps[5]) * 1.67)))
+    check(r["status"] == "poor_signal" and r["error_code"] == "RATE_MISMATCH",
+          "pipeline: a NISO101 packet whose PR disagrees with its pleth HR -> poor_signal RATE_MISMATCH")
 
     print("\n%d checks failed" % len(fails) if fails else "\nALL CHECKS PASSED")
     return 1 if fails else 0

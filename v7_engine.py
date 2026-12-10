@@ -120,8 +120,24 @@ PS_PRE, PS_POST, PS_GAP = 3, 2, 1200
 PATIENT_PRIOR = float(os.getenv("V7_PATIENT_PRIOR", "0"))
 PRIOR_CAP     = float(os.getenv("V7_PRIOR_CAP", "10"))
 TREND_HIST    = 5                                             # slots kept for the trend field
+# Anchor window (2026-12-10). Only good epochs within ANCHOR_MAX_SEC of the first epoch after the cuff
+# build its anchor. If N_ANCHOR are not collected by then, ANCHOR_MIN_LATE or more build it anyway;
+# fewer and the cuff gets no anchor (no v7 value until the next cuff). Before, the buffer waited
+# indefinitely, so a cuff at 08:00 with poor signal until 14:00 was tied to 14:00 morphology.
+# CIMS replay (52 anchors): median build 24 min, 90th pct 191 min, 6 took > 3 h. 3 h keeps 91% of the
+# published slots (1 h kept only 74%) with next-cuff accuracy unchanged and false alerts 20 -> 17.
+ANCHOR_MAX_SEC  = int(os.getenv("V7_ANCHOR_MAX_SEC", "10800"))
+ANCHOR_MIN_LATE = int(os.getenv("V7_ANCHOR_MIN_LATE", "3"))
+# Sample-rate check (2026-12-10). The pleth HR at the assumed rate must agree with the device pulse
+# rate (pr=, NISO101 spo2.PR) within RATE_TOL (a 120 Hz packet read as 200 Hz gives 1.67x, the reverse
+# 0.60x), and an epoch whose rate differs from the anchor's is not scored. On 2,899 GOOD CIMS epochs
+# matched to the device PR (ebp_readings.db, +-90 s) the ratio is 1.01 median, 0.75-1.46 for the middle
+# 99%: about 1% of genuine epochs fall outside 0.70-1.45. off = no check.
+RATE_CHECK    = os.getenv("V7_RATE_CHECK", "1").strip().lower() not in ("0", "false", "no", "off", "")
+RATE_TOL      = (0.70, 1.45)
 
-_CORE = ["aix", "ri", "ipa", "dvp_time", "stiffness_idx"]     # all-NaN together <=> no notch
+# gate: these model features all present <=> a notch was found (overridden by manifest "gate_core")
+_CORE = ["aix", "ri", "ipa", "dvp_time", "stiffness_idx"]
 
 
 def _fresh_state():
@@ -150,6 +166,10 @@ def _fresh_state():
         ps_pre=[], ps_pend=None,      # probe shift: last good epochs [log PI, features, ts]; open candidate
         ps_n=0,                       # confirmed probe shifts since the anchor
         cuff_hist=[],                 # [sbp, dbp] of the patient's cuffs (patient prior)
+        anchor_open=None,             # ts of the first epoch after the anchoring cuff (anchor window)
+        anchor_fail=False,            # the anchor window closed without enough good epochs
+        anchor_fs=None,               # sample rate of the epochs that built the anchor
+        model_id=None,                # model + feature version the anchor features belong to
     )
 
 
@@ -165,7 +185,14 @@ class V7Engine(object):
             self.version = man.get("version", "v7")
             self._nm = list(man["features"])
             self._cols = [V.NAMES.index(n) for n in self._nm]
-            self._core_idx = [self._nm.index(c) for c in _CORE]
+            core = man.get("gate_core") or [c for c in _CORE if c in self._nm]
+            self._core_idx = [self._nm.index(c) for c in core]
+            self.feature_version = man.get("feature_version", "bpv4.0")
+            if self.feature_version != getattr(V, "FEATURE_VERSION", "bpv4.0"):
+                raise RuntimeError("model %s was trained on %s features but bpv4_features.py is %s"
+                                   % (man.get("version"), self.feature_version,
+                                      getattr(V, "FEATURE_VERSION", "bpv4.0")))
+            self.model_id = "%s|%s|%d" % (man.get("version", "v7"), self.feature_version, len(self._nm))
             med = json.load(open(os.path.join(model_dir, "feature_medians.json")))["medians"]
             self._feat_med = np.asarray([float(med[n]) for n in self._nm], float)
             self._ms = joblib.load(os.path.join(model_dir, "v7_sbp.pkl"))
@@ -198,6 +225,16 @@ class V7Engine(object):
         except Exception as e:
             print("[V7] state load failed for %s: %s: %s" % (adm, type(e).__name__, e))
             sys.stdout.flush()
+        if s.get("model_id") != self.model_id and (s.get("anchor_f") is not None or s.get("buf") or s.get("win")):
+            # state written by another model / feature version: its anchor features and slot values
+            # are meaningless to this model. Keep the cuffs and the latched alert, rebuild the anchor.
+            print("[V7] %s state from model %s, engine is %s: anchor rebuilt"
+                  % (adm, s.get("model_id"), self.model_id))
+            sys.stdout.flush()
+            s.update(anchor_f=None, buf=[], anchor_open=None, anchor_fail=False, anchor_fs=None,
+                     win=[], win_key=None, win_epochs=0, win_first_ts=None, ema=None, early_done=False,
+                     cbuf=[], cbase=None, ps_pre=[], ps_pend=None, run=0, hot_run=0, hist=[])
+        s["model_id"] = self.model_id
         return s
 
     def save_state(self, adm, s):
@@ -230,6 +267,7 @@ class V7Engine(object):
             # DECAY, don't reset (prototype FIX 2): one quiet slot must not undo an established
             # patient. Two consecutive quiet slots still drop them back to LOW confidence.
             s["run"] = max(0, s["run"] - 1)
+            s["hot_run"] = 0           # breaching slots must be CONSECUTIVE: a dropped slot breaks the chain
             return None
         raw_s = float(np.median([v[0] for v in vals]))
         raw_d = float(np.median([v[1] for v in vals]))
@@ -343,7 +381,7 @@ class V7Engine(object):
         return {"trend": label, "slope": round(slope, 2), "readings": n}
 
     # ------------------------------------------------------------------ main entry
-    def score_epoch(self, adm, samples, fs, ts, ref_sbp, ref_dbp, ref_ts, extras=None):
+    def score_epoch(self, adm, samples, fs, ts, ref_sbp, ref_dbp, ref_ts, extras=None, pr=None):
         """One pleth epoch. Loads, updates and saves this admission's state.
 
         Returns a dict:
@@ -358,6 +396,8 @@ class V7Engine(object):
                          as CALIBRATING for this slot, else None (see CAL_PUBLISH)
             alert        latched alert string ("" if none)
             trend        legacy-shaped trend block
+
+        pr (optional) is the device pulse rate for this packet; it drives the sample-rate check.
         """
         s = self.load_state(adm)
         out = dict(quality="", good=False, state="", epoch_value=None, window=None,
@@ -387,7 +427,9 @@ class V7Engine(object):
                     s["last_ref_ts"] = new_ts
                 d_s = float(ref_sbp) - s["anchor_s"] if s["anchor_s"] is not None else None
                 d_d = float(ref_dbp or 0) - s["anchor_d"] if s["anchor_d"] is not None else None
-                outside = (s["anchor_key"] is None
+                # a cuff always anchors when there is no usable anchor (none yet, or the last one's
+                # window closed without enough good epochs); otherwise only beyond the range
+                outside = (s["anchor_key"] is None or s.get("anchor_fail")
                            or abs(d_s) >= REANCHOR_SBP or abs(d_d) >= REANCHOR_DBP)
                 s["last_cuff"] = dict(sbp=float(ref_sbp), dbp=float(ref_dbp or 0), ts=new_ts,
                                       anchored=bool(outside))
@@ -404,7 +446,8 @@ class V7Engine(object):
                              win=[], win_key=None, win_epochs=0, win_first_ts=None,
                              last_value=None, hist=[], cal_key=None, early_done=False,
                              ema=None, cbuf=[], cbase=None, azero=[0.0, 0.0], alert_dir=0,
-                             ps_pre=[], ps_pend=None, ps_n=0)
+                             ps_pre=[], ps_pend=None, ps_n=0,
+                             anchor_open=None, anchor_fail=False, anchor_fs=None)
                     print("[V7] new anchor cuff for %s: %s/%s (ref id %s)" % (adm, ref_sbp, ref_dbp, rid))
                 else:
                     # inside the range: keep the anchor, its baseline, the open slot and the run;
@@ -429,7 +472,9 @@ class V7Engine(object):
             sys.stdout.flush()
             s["win"], s["win_key"], s["win_epochs"], s["win_first_ts"] = [], None, 0, None
             s["run"] = max(0, s["run"] - 1)
-        s["last_epoch_ts"] = ts
+            s["hot_run"] = 0
+        # (last_epoch_ts is updated below, only by epochs that produce features: flat / featureless
+        # packets used to refresh it, so a silence of hours never discarded the open slot)
 
         # ---- stage A: flat / short ---------------------------------------------------------
         x = np.asarray([v for v in (samples or [])
@@ -444,6 +489,25 @@ class V7Engine(object):
         if f is None:
             out["quality"], out["state"] = "NO_FEATURES", "flat signal"
             return self._finish(adm, s, out, ts)
+        s["last_epoch_ts"] = ts
+        if RATE_CHECK:
+            bad = None
+            hr = float(f[V.NAMES.index("hr")])
+            try:
+                prv = float(pr) if pr is not None else None
+            except (TypeError, ValueError):
+                prv = None
+            if prv is not None and 30 <= prv <= 220 and np.isfinite(hr):
+                r = hr / prv
+                if not (RATE_TOL[0] <= r <= RATE_TOL[1]):
+                    bad = "pleth HR %.0f vs device PR %.0f at %s Hz" % (hr, prv, fs)
+            if bad is None and s.get("anchor_fs") is not None and float(fs or 200.0) != s["anchor_fs"]:
+                bad = "epoch at %s Hz, anchor built at %s Hz" % (fs, s["anchor_fs"])
+            if bad:
+                print("[V7] %s epoch not scored: %s" % (adm, bad))
+                sys.stdout.flush()
+                out["quality"], out["state"], out["rate_mismatch"] = "RATE_MISMATCH", "poor signal", bad
+                return self._finish(adm, s, out, ts)
         fv = np.asarray(f, float)[self._cols]
         nb, tc = float(q[0]), float(q[1])
         notch = not bool(np.isnan(fv[self._core_idx]).any())
@@ -457,16 +521,34 @@ class V7Engine(object):
             return self._finish(adm, s, out, ts)
 
         if s["anchor_f"] is None:
-            if good:
+            if s.get("anchor_fail"):
+                out["state"] = "no anchor"
+                return self._finish(adm, s, out, ts)
+            if s.get("anchor_open") is None:
+                s["anchor_open"] = ts
+            late = ts - s["anchor_open"] > ANCHOR_MAX_SEC
+            if good and not late:
                 self._ps_note(s, fvi, q, ts)
                 s["buf"].append([float(v) for v in fvi])
                 s.setdefault("cbuf", []).append(C.pick(f, V.NAMES))
-                if len(s["buf"]) >= N_ANCHOR:
-                    s["anchor_f"] = [float(v) for v in np.median(np.asarray(s["buf"], float), 0)]
-                    s["buf"] = []
-                    s["cbase"], s["cbuf"] = C.baseline(s["cbuf"]), []
-                    print("[V7] anchor built for %s from %d good epochs" % (adm, N_ANCHOR))
-                    sys.stdout.flush()
+                s["anchor_fs"] = float(fs or 200.0)
+            if len(s["buf"]) >= N_ANCHOR or (late and len(s["buf"]) >= ANCHOR_MIN_LATE):
+                n_b = len(s["buf"])
+                s["anchor_f"] = [float(v) for v in np.median(np.asarray(s["buf"], float), 0)]
+                s["buf"] = []
+                s["cbase"], s["cbuf"] = C.baseline(s["cbuf"]), []
+                print("[V7] anchor built for %s from %d good epochs" % (adm, n_b))
+                sys.stdout.flush()
+                if late:
+                    out["state"] = "calibrating"      # this (late) epoch is not scored; the next one is
+                    return self._finish(adm, s, out, ts)
+            elif late:
+                print("[V7] %s: only %d good epochs in the %d s after the cuff - no anchor until the next cuff"
+                      % (adm, len(s["buf"]), ANCHOR_MAX_SEC))
+                s["anchor_fail"], s["buf"], s["cbuf"] = True, [], []
+                sys.stdout.flush()
+                out["state"] = "no anchor"
+                return self._finish(adm, s, out, ts)
             out["state"] = "calibrating"
             out["calibrating"] = "%d/%d" % (len(s["buf"]), N_ANCHOR) if s["anchor_f"] is None else "%d/%d" % (N_ANCHOR, N_ANCHOR)
             self._maybe_cal(s, out, ts)
@@ -492,8 +574,13 @@ class V7Engine(object):
         if s["win_key"] is None:
             s["win_key"], s["win_first_ts"] = key, ts
         elif key != s["win_key"]:
+            gap = key - s["win_key"]
             out["window"] = self._finalise_window(s)
             s["win_key"], s["win_first_ts"] = key, ts
+            if gap > 1:
+                # wall-clock slots with no scored epoch at all count as quiet slots
+                s["hot_run"] = 0
+                s["run"] = max(0, s["run"] - (gap - 1))
         s["win_epochs"] += 1
         if good and not held:
             # unrounded, so the slot median is bit-identical to the dashboard runtime's

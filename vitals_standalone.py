@@ -871,9 +871,13 @@ def _process_vitals(json_data):
             sys.stdout.flush()
 
         v7_in = [float(v) for v in raw_pleth if isinstance(v, (int, float, np.integer, np.floating))]
+        # device pulse rate for v7's sample-rate check (NISO101 spo2.PR, set from PR_ALL above)
+        _sp = json_data.get("spo2") if isinstance(json_data.get("spo2"), dict) else {}
+        _pr = _sp.get("PR", _sp.get("pulseRate")) if device_type == DEVICE_BERRYMED else None
         res = v7_engine.score_epoch(adm_id, v7_in, fs=actual_hz, ts=epoch_ts,
                                     ref_sbp=ref_s, ref_dbp=ref_d, ref_ts=ref_ts,
-                                    extras=(hb_pred, glu_pred))
+                                    extras=(hb_pred, glu_pred),
+                                    pr=(_pr if isinstance(_pr, (int, float)) else None))
 
         sqi_out = {**(sqi_info if isinstance(sqi_info, dict) else {}),
                    "v7_quality": res["quality"],
@@ -931,6 +935,13 @@ def _process_vitals(json_data):
             if res["state"] == "no reference":
                 return {**common, "status": "ignored", "error_code": "NO_REFERENCE_CUFF", "sqi": sqi_out,
                         "message": "No reference cuff yet. v7 estimates change from a cuff, so nothing to anchor to."}
+            if res["state"] == "no anchor":
+                return {**common, "status": "poor_signal", "error_code": "NO_ANCHOR", "sqi": sqi_out,
+                        "message": "Too few clean epochs in the hour after the cuff to anchor v7. "
+                                   "No estimate until the next manual cuff."}
+            if res.get("rate_mismatch"):
+                return {**common, "status": "poor_signal", "error_code": "RATE_MISMATCH", "sqi": sqi_out,
+                        "message": f"Epoch not scored: sample rate looks wrong ({res['rate_mismatch']})."}
             if res["state"] == "calibrating":
                 return {**common, "status": "accumulating", "sqi": sqi_out,
                         "elapsed_seconds": 0, "target_seconds": int(V7_WINDOW_SEC), "bp": {},

@@ -150,7 +150,7 @@ def _mv(a, b):
 
 
 def score(pats, min_cuffs=1):
-    eng = E.V7Engine(DictStore())
+    eng = E.V7Engine(DictStore(), model_dir=E.MODEL_DIR)
     c = collections.Counter()
     alert_vs = []                      # (|shown-next|, |raw-next|) on alert slots
     for adm, rows in pats.items():
@@ -275,7 +275,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--glob", default="ebp_dashboard/pleth_capture/**/*.jsonl*")
     ap.add_argument("--set", nargs="*", help="override v7_engine globals, e.g. SMOOTH=0 N_ANCHOR=5")
-    ap.add_argument("--cache", default=os.path.join(_REPO, "test_pipeline", "out", "replay_feat_cache.pkl"))
+    ap.add_argument("--cache", default=os.path.join(_REPO, "test_pipeline", "out",
+                                                    "replay_feat_cache_%s.pkl" % E.V.FEATURE_VERSION))
     ap.add_argument("--label", default="")
     ap.add_argument("--ps-random", default="", help="P:SEED - random-timing control for the probe-shift detector")
     a = ap.parse_args()

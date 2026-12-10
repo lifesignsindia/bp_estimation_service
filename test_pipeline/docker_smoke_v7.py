@@ -96,7 +96,7 @@ def main():
         print("[out] %-7s slot=%s..%s  bp=%s/%s ref=%s/%s  n=%s conf=%s alert=%r hb=%s glu=%s" % (
             d["status"], d.get("window", {}).get("start"), d.get("window", {}).get("end"),
             bp.get("estimated_sbp"), bp.get("estimated_dbp"), bp.get("reference_sbp"), bp.get("reference_dbp"),
-            d.get("reading_count"), d.get("confidence"), d.get("alert"), d.get("hemoglobin"), d.get("estimated_glucose")))
+            d.get("reading_count"), d.get("confidence"), d.get("alert"), d.get("estimated_hemoglobin"), d.get("estimated_glucose")))
     c.close()
     slots = len({int(x) // 900 for x in np.arange(now - (now % 900) + 30 + 180 * 7, t + 1, 180)})
     print("[smoke] %d payloads on %s for ~%d slots touched; statuses=%s"

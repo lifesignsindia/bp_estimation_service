@@ -158,6 +158,45 @@ change = >= 15 SBP or >= 10 DBP, defaults unchanged:
 If it passes, set `V7_CHANGE_CHECK=live`. If not, it stays in shadow; signals or thresholds are
 changed only with a new pass mark written before re-testing on data not yet used.
 
+### Cuff check and alert fixes (2026-12-10)
+
+**Cuff check** (`vitals_standalone._cuff_check`, `EBP_CUFF_CHECK=0` turns it off). v7 measures only
+CHANGE from the cuff, so a wrong cuff is carried silently - the pleth cannot tell a 120 cuff from a
+150 one. The check only catches impossible or very unusual readings:
+
+| verdict | rule | effect |
+|---|---|---|
+| REJECT | systolic <= diastolic, pulse pressure < 10, systolic outside 60-260, diastolic outside 30-150 | cuff packet `status: error`, `error_code: CUFF_IMPLAUSIBLE`, `alert: CHECK_CUFF`; reference unchanged |
+| SUSPECT | jump >= 40 systolic or >= 25 diastolic from the last TRUSTED cuff within 6 h; or systolic outside 80-190 / diastolic outside 40-115 / pulse pressure outside 20-100, unless the previous cuff confirms it | taken as the reference; cuff packet `error_code: CUFF_CHECK`, `alert: CHECK_CUFF`; every published value then carries `status: alert`, `alert: CHECK_CUFF` and a `cuff_check` block until a confirming cuff |
+| confirm | a cuff within 15/10 of the suspect cuff | clears the check; it becomes the trusted cuff |
+
+A jump is measured against the last trusted cuff, so the correction after a bad cuff (174 -> 99,
+trusted 126) is not flagged. A device re-send within 5 mmHg is still dropped as a duplicate before
+the check, so it cannot confirm a suspect cuff - a manual entry or a new reading can. A cuff with no
+timestamp gets the jump rule as if it were recent. On 738 NISO101-patient cuffs (74 admissions:
+CIMS sheet, dashboard exports, Mongo) it rejects 1 (82/80) and flags 29 (3.9%), including the 174/99
+the ward confirmed wrong and flip-flops such as 165 -> 112 -> 165 within 4 minutes.
+
+**Alert measured since the newest cuff** (`V7_ALERT_REZERO`, default on). After a cuff inside the
+re-anchor range the alert reads the pleth change SINCE that cuff (the change v7 already believed at
+that moment is zeroed). Before, the drift the nurse's cuff had just answered re-raised the same
+alert two slots (30 min) later. The displayed value is unchanged (still anchored on the reference
+in use). Replay of the CIMS captures (`test_pipeline/replay_eval_v7.py`, 65 admissions, 110 cuffs):
+alert episodes 32 -> 28, false 22 -> 20, confirmed 6 -> 4, slots carrying an alert 26.7% -> 22.9%.
+The 2 lost confirmations were both re-raises 13-15 min after a within-range cuff on one patient.
+Either way the alert discriminates weakly (intervals with an alert: real moves 46% vs stable 28%
+before, 38% vs 25% after).
+
+**Alert basis** stays the RAW slot median (`V7_ALERT_BASIS=raw`). Alerting on the smoothed value
+was tested and rejected: 1 confirmed vs 14 false. Showing the raw value on alert slots was rejected
+too: the shown (smoothed) value is closer to the next cuff on alert slots (59% vs 37% within 15).
+
+**New payload fields** (bp block, on every published slot): `last_cuff_sbp/dbp` (the newest cuff,
+which may sit inside the range and so not be the reference), `reference_updated` (did the newest
+cuff become the reference), `pleth_change_sbp/dbp` (the change the alert reads, since the newest
+cuff), `alert_direction` (`up` / `down` while a BP alert is latched). The alert message now states
+the pleth change and both cuffs instead of implying the shown value moved 15 mmHg.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

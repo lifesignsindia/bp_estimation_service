@@ -91,6 +91,14 @@ REANCHOR_DBP  = float(os.getenv("V7_REANCHOR_DBP", "10"))
 SMOOTH        = os.getenv("V7_SMOOTH", "1").strip().lower() not in ("0", "false", "no", "off", "")
 SMOOTH_ALPHA  = float(os.getenv("V7_SMOOTH_ALPHA", "0.25"))
 SMOOTH_SHRINK = float(os.getenv("V7_SMOOTH_SHRINK", "0.5"))
+# Alert basis (2026-12-10). "raw" = the raw slot median (the validated rule); "ema" = the smoothed
+# per-epoch average v7 publishes, before the half-shrink. Both are compared with the CUFF IN USE.
+ALERT_BASIS   = os.getenv("V7_ALERT_BASIS", "raw").strip().lower()
+# After a cuff INSIDE the re-anchor range the alert measures the pleth change SINCE THAT CUFF: the
+# change v7 already believed in at that moment is zeroed. Without it a drift that the nurse's cuff
+# had just answered re-raised the same alert two slots (30 min) later. A cuff that re-anchors
+# zeroes it anyway. V7_ALERT_REZERO=0 restores "always measured from the anchor".
+ALERT_REZERO  = os.getenv("V7_ALERT_REZERO", "1").strip().lower() not in ("0", "false", "no", "off", "")
 TREND_HIST    = 5                                             # slots kept for the trend field
 
 _CORE = ["aix", "ri", "ipa", "dvp_time", "stiffness_idx"]     # all-NaN together <=> no notch
@@ -117,6 +125,8 @@ def _fresh_state():
         chg_run=0, chg_dir=0,         # consecutive slots past the change threshold, and their sign
         chg="", chg_since=None,       # latched change check ("up" / "down"), until a new cuff
         cuffs_seen=[],                # systolic of earlier cuffs (mean-reversion opinion)
+        azero=[0.0, 0.0],             # pleth change [sbp, dbp] already believed at the newest cuff
+        alert_dir=0,                  # +1 / -1: direction of the latched alert
     )
 
 
@@ -207,10 +217,9 @@ class V7Engine(object):
         s["n_windows"] += 1
         s["hist"] = (s["hist"] + [[round(sbp, 1), round(dbp, 1)]])[-TREND_HIST:]
         established = s["run"] >= 2
-        # the alert rule reads the RAW slot median, as before smoothing: the shown value only
-        # carries half of v7's change, so it could never reach the +-15/+-10 breach
-        hot_s = abs(raw_s - s["anchor_s"]) >= ALERT_SBP
-        hot_d = abs(raw_d - s["anchor_d"]) >= ALERT_DBP
+        # the alert reads the RAW slot median (or the unshrunk EMA, ALERT_BASIS), never the shown
+        # value: that only carries half of v7's change, so it could never reach the +-15/+-10 breach
+        chg_s, chg_d, hot_s, hot_d = self._hot(s, raw_s, raw_d)
         hot = hot_s or hot_d
         s["hot_run"] = s["hot_run"] + 1 if hot else 0
         alert_new = False
@@ -224,6 +233,7 @@ class V7Engine(object):
             if hot_d:
                 which.append("DBP")
             s["alert"] = "+".join(which) or "SBP"
+            s["alert_dir"] = int(np.sign(chg_s if hot_s else chg_d)) or 1
             s["alert_since"] = time.time()
             s["alert_win"] = s["win_key"]
             alert_new = True
@@ -235,8 +245,21 @@ class V7Engine(object):
             key=s["win_key"], start=s["win_key"] * WINDOW_SEC, end=(s["win_key"] + 1) * WINDOW_SEC,
             established=established, hot=hot, hot_sbp=hot_s, hot_dbp=hot_d,
             alert=s["alert"], alert_new=alert_new, run=s["run"],
+            alert_dir=(s.get("alert_dir") or None) if s["alert"] else None,
+            chg_sbp=round(chg_s, 1), chg_dbp=round(chg_d, 1), last_cuff=s.get("last_cuff"),
             change=self._change(s, vals),
         )
+
+    @staticmethod
+    def _hot(s, raw_s, raw_d):
+        """Pleth change since the newest cuff [sbp, dbp] on the alert basis, and whether it breaches
+        +-ALERT_SBP / +-ALERT_DBP."""
+        e = s.get("ema")
+        b_s, b_d = (e[0], e[1]) if (ALERT_BASIS == "ema" and e is not None) else (raw_s, raw_d)
+        z = s.get("azero") or [0.0, 0.0]
+        chg_s = b_s - s["anchor_s"] - z[0]
+        chg_d = b_d - s["anchor_d"] - z[1]
+        return chg_s, chg_d, abs(chg_s) >= ALERT_SBP, abs(chg_d) >= ALERT_DBP
 
     def _change(self, s, vals):
         """Change check on a closed slot (see v7_change). Updates the latch; returns the block that
@@ -341,12 +364,16 @@ class V7Engine(object):
                              anchor_f=None, buf=[], run=0, hot_run=0,
                              win=[], win_key=None, win_epochs=0, win_first_ts=None,
                              last_value=None, hist=[], cal_key=None, early_done=False,
-                             ema=None, cbuf=[], cbase=None)
+                             ema=None, cbuf=[], cbase=None, azero=[0.0, 0.0], alert_dir=0)
                     print("[V7] new anchor cuff for %s: %s/%s (ref id %s)" % (adm, ref_sbp, ref_dbp, rid))
                 else:
                     # inside the range: keep the anchor, its baseline, the open slot and the run;
-                    # restart the breach count so a retired alert needs 2 fresh breaching slots
-                    s["hot_run"] = 0
+                    # restart the breach count so a retired alert needs 2 fresh breaching slots, and
+                    # measure the alert from this cuff on (ALERT_REZERO)
+                    s["hot_run"], s["alert_dir"] = 0, 0
+                    e = s.get("ema")
+                    s["azero"] = ([e[0] - s["anchor_s"], e[1] - s["anchor_d"]]
+                                  if (ALERT_REZERO and e is not None) else [0.0, 0.0])
                     print("[V7] cuff %s/%s for %s within +-%g/+-%g of anchor %s/%s (%+.0f/%+.0f) - "
                           "anchor KEPT, alert retired" % (ref_sbp, ref_dbp, adm, REANCHOR_SBP, REANCHOR_DBP,
                                                           s["anchor_s"], s["anchor_d"], d_s, d_d))
@@ -458,8 +485,7 @@ class V7Engine(object):
         sbp, dbp = V7Engine._shown(s, raw_s, raw_d)
         hb  = [v[2] for v in vals if isinstance(v[2], (int, float))]
         glu = [v[3] for v in vals if isinstance(v[3], (int, float))]
-        hot_s = abs(raw_s - s["anchor_s"]) >= ALERT_SBP
-        hot_d = abs(raw_d - s["anchor_d"]) >= ALERT_DBP
+        chg_s, chg_d, hot_s, hot_d = V7Engine._hot(s, raw_s, raw_d)
         return dict(
             sbp=round(sbp, 1), dbp=round(dbp, 1), sbp_raw=round(raw_s, 1), dbp_raw=round(raw_d, 1),
             hb=(round(float(np.mean(hb)), 1) if hb else None),
@@ -468,6 +494,8 @@ class V7Engine(object):
             key=s["win_key"], start=s["win_key"] * WINDOW_SEC, end=(s["win_key"] + 1) * WINDOW_SEC,
             established=False, hot=hot_s or hot_d, hot_sbp=hot_s, hot_dbp=hot_d,
             alert=s["alert"], alert_new=False, run=s["run"], early=True,
+            alert_dir=(s.get("alert_dir") or None) if s["alert"] else None,
+            chg_sbp=round(chg_s, 1), chg_dbp=round(chg_d, 1), last_cuff=s.get("last_cuff"),
         )
 
     @staticmethod

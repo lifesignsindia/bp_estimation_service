@@ -359,6 +359,10 @@ def run():
               "first slot LOW with no alert; alert fires on the second consecutive breaching slot")
         check(first_alert is not None and all(s[0] == "alert" for s in pubs[first_alert:]),
               "alert stays latched on every following slot")
+        al = [s[4] for s in seq if s[0] == "alert"]
+        check(bool(al) and al[0].get("pleth_change_sbp") == 20 and al[0].get("alert_direction") == "up"
+              and al[0].get("last_cuff_sbp") == 110 and al[0].get("reference_updated") is True,
+              "alert payload: pleth change +20 since the last cuff 110/70, direction up, cuff became the reference")
         # ---- 10. smoothing: shown = anchor + 0.5 * (EMA - anchor); the alert reads the raw median
         shown = [s[4] for s in seq if s[0] in ("success", "alert") and s[2] != "CALIBRATING"]
         check(bool(shown) and all(b.get("estimated_sbp") == 120 and b.get("estimated_dbp") == 71 for b in shown),
@@ -406,6 +410,29 @@ def run():
               "within-range cuff retires the alert and v7 keeps producing values (no re-calibration)")
         check((st.get("last_cuff") or {}).get("sbp") == 118.0 and (st.get("last_cuff") or {}).get("anchored") is False,
               "within-range cuff is recorded as the last cuff, not anchored")
+        # ---- 5b'. after a within-range cuff the alert measures the change SINCE that cuff -----
+        # the steady +20 drift that the 118/76 cuff answered must not re-raise the alert 30 min later
+        rz = []
+        for i in range(12):
+            t += 180
+            rz.append(VS.process_vitals(epoch(eps[(i + 5) % len(eps)], t)))
+        pub_rz = [x for x in rz if x["status"] in ("success", "alert")]
+        check(bool(pub_rz) and all(x["status"] == "success" and x["alert"] == "" for x in pub_rz)
+              and pub_rz[-1]["bp"]["last_cuff_sbp"] == 118 and pub_rz[-1]["bp"]["reference_sbp"] == 110
+              and pub_rz[-1]["bp"]["reference_updated"] is False and abs(pub_rz[-1]["bp"]["pleth_change_sbp"]) <= 1,
+              "after a within-range cuff the old +20 drift does not re-raise the alert; payload: last cuff 118, reference 110")
+        E7.ALERT_REZERO = False
+        try:
+            t += 180
+            VS.process_vitals(cuff(124, 78, t))                # within range of 110/70 again (+14/+8)
+            rz = []
+            for i in range(12):
+                t += 180
+                rz.append(VS.process_vitals(epoch(eps[(i + 5) % len(eps)], t)))
+            check(any(x["status"] == "alert" for x in rz),
+                  "V7_ALERT_REZERO=off: the same drift re-raises the alert after a within-range cuff (old behaviour)")
+        finally:
+            E7.ALERT_REZERO = True
         # a MANUAL entry inside the range follows the same rule
         t += 180
         VS.process_vitals(cuff(112, 72, t, manual=True))
@@ -474,7 +501,7 @@ def run():
     real_pick = E7.C.pick
     E7.C.pick = _fake_pick
     try:
-        cc = _run_change(160, 100)
+        cc = _run_change(140, 90)           # a believable move: 160/100 -> 110/70 would be a CHECK_CUFF jump
         check(bool(cc) and cc[0]["change_check"]["mode"] == "shadow" and cc[0]["change_check"]["suspected"] is False,
               "change check: reported on closed slots, shadow mode, quiet while the signals are at baseline")
         up = [o for o in cc if o["change_check"]["suspected"]]
@@ -499,6 +526,49 @@ def run():
     finally:
         E7.C.pick = real_pick
         E7.C.MODE = "shadow"
+
+    # ---- 12. cuff check: impossible cuffs rejected, unusual ones flagged CHECK_CUFF -----------
+    H, T0 = 3600, 1786353480               # real epoch seconds: an unknown cuff time is treated as recent
+    cc = VS._cuff_check
+    check(cc(82, 80, 1000, {})[0] == "reject" and cc(120, 125, 1000, {})[0] == "reject"
+          and cc(55, 30, 1000, {})[0] == "reject", "cuff check: 82/80, 120/125 and 55/30 are rejected")
+    tr = {"sbp": 126, "dbp": 71, "timestamp": T0, "check": None, "trusted": {"sbp": 126, "dbp": 71, "ts": T0}}
+    v, why = cc(174, 99, T0 + 4.9 * H, tr)
+    check(v == "suspect" and "+48/+28" in why, "cuff check: 174/99 4.9 h after 126/71 is suspect (the CIMS bad cuff)")
+    bad = {"sbp": 174, "dbp": 99, "timestamp": T0 + 4.9 * H, "check": why, "trusted": {"sbp": 126, "dbp": 71, "ts": T0}}
+    check(cc(99, 52, T0 + 7.7 * H, bad) == (None, None), "cuff check: the correction 99/52 after the bad 174/99 is trusted")
+    check(cc(170, 97, T0 + 5.2 * H, bad) == (None, None), "cuff check: 170/97 confirms the suspect 174/99")
+    check(cc(174, 99, T0 + 30 * H, tr) == (None, None), "cuff check: the same jump more than 6 h later is not flagged")
+    check(cc(200, 120, 1000, {})[0] == "suspect" and cc(122, 78, 1000, {}) == (None, None),
+          "cuff check: a first cuff of 200/120 is suspect, 122/78 is not")
+    check(cc(170, 100, T0 + 4 * H, {"sbp": 120, "dbp": 70, "timestamp": T0})[0] == "suspect",
+          "cuff check: a reference stored before the check (no 'trusted') counts as trusted")
+    ref_before = VS._ref_read(ADM)
+    t += 600
+    r = VS.process_vitals(cuff(82, 80, t))
+    check(r["status"] == "error" and r["error_code"] == "CUFF_IMPLAUSIBLE" and r["alert"] == "CHECK_CUFF"
+          and VS._ref_read(ADM)["sbp"] == ref_before["sbp"], "cuff 82/80: rejected with CHECK_CUFF, reference unchanged")
+    t += 60
+    r = VS.process_vitals(cuff(ref_before["sbp"] + 52, ref_before["dbp"] + 24, t))
+    check(r["status"] == "ignored" and r["error_code"] == "CUFF_CHECK" and r["alert"] == "CHECK_CUFF"
+          and VS._ref_read(ADM)["check"], "a +52 mmHg jump is taken as the reference but flagged CHECK_CUFF")
+    outs = []
+    for i in range(30):
+        t += 180
+        outs.append(VS.process_vitals(epoch(eps[i % len(eps)], t)))
+    pub = [o for o in outs if o["status"] in ("success", "alert")]
+    check(bool(pub) and all(o["status"] == "alert" and o["alert"] == "CHECK_CUFF" and o["cuff_check"]["suspect"]
+                            and "re-take a manual cuff" in o["message"] for o in pub),
+          "every value published on a suspect cuff carries status alert CHECK_CUFF")
+    t += 60
+    VS.process_vitals(cuff(ref_before["sbp"] + 50, ref_before["dbp"] + 22, t, manual=True))
+    outs = []
+    for i in range(30):
+        t += 180
+        outs.append(VS.process_vitals(epoch(eps[i % len(eps)], t)))
+    pub = [o for o in outs if o["status"] in ("success", "alert")]
+    check(not VS._ref_read(ADM)["check"] and bool(pub) and not any(o["alert"] == "CHECK_CUFF" or "cuff_check" in o for o in pub),
+          "a confirming manual cuff clears CHECK_CUFF")
 
     print("\n%d checks failed" % len(fails) if fails else "\nALL CHECKS PASSED")
     return 1 if fails else 0

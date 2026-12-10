@@ -126,12 +126,62 @@ except Exception as e:
     sys.stdout.flush()
     sys.exit(1)
 
-def _ref_write(adm_id, sbp, dbp, timestamp):
+def _ref_write(adm_id, sbp, dbp, timestamp, check=None, trusted=None):
+    """check: why this cuff looks wrong (None = it passed the cuff check). trusted: the newest cuff
+    that passed, dict(sbp, dbp, ts) - the cuff check measures a jump against it."""
     _redis.setex(
         f"ref:{adm_id}",
         cfg.REDIS_REF_TTL,
-        json.dumps({"sbp": sbp, "dbp": dbp, "timestamp": timestamp})
+        json.dumps({"sbp": sbp, "dbp": dbp, "timestamp": timestamp, "check": check, "trusted": trusted})
     )
+
+
+# ── Cuff check (2026-12-10): "is this reference believable?" ─────────────────────────────────────
+# v7 only measures CHANGE from the cuff, so a wrong cuff is carried silently: the pleth cannot tell
+# a 120 cuff from a 150 one. These rules only catch readings that are impossible or very unusual.
+#   REJECT  (reference unchanged, CUFF_IMPLAUSIBLE): systolic <= diastolic, pulse pressure < 10,
+#           systolic outside 60-260 or diastolic outside 30-150.
+#   SUSPECT (taken as the reference, alert CHECK_CUFF until a confirming cuff): a jump of >= 40
+#           systolic or >= 25 diastolic from the last TRUSTED cuff within 6 h; or an unusual value
+#           (systolic outside 80-190, diastolic outside 40-115, pulse pressure outside 20-100) that
+#           the previous cuff does not confirm (within 15/10).
+#   A cuff within 15/10 of a suspect cuff confirms it and clears the check.
+# On 738 NISO101-patient cuffs (CIMS sheet, dashboard exports, Mongo; 74 admissions): 1 rejected
+# (82/80), 29 suspect (3.9%) - incl. the 174/99 the ward confirmed wrong, and flip-flops such as
+# 165 -> 112 -> 165 within 4 minutes. EBP_CUFF_CHECK=0 turns it off.
+CUFF_CHECK = os.getenv("EBP_CUFF_CHECK", "1").strip().lower() not in ("0", "false", "no", "off", "")
+_CUFF_JUMP_S, _CUFF_JUMP_D, _CUFF_JUMP_H = 40, 25, 6.0
+
+
+def _trusted_of(prev_ref):
+    """The last trusted cuff. References stored before the cuff check have no 'trusted' field: the
+    stored cuff itself is then taken as trusted."""
+    if "trusted" in prev_ref:
+        return prev_ref.get("trusted")
+    if (prev_ref.get("sbp") or 0) > 0:
+        return {"sbp": prev_ref.get("sbp"), "dbp": prev_ref.get("dbp"), "ts": prev_ref.get("timestamp")}
+    return None
+
+
+def _cuff_check(sbp, dbp, ts, prev_ref):
+    """-> ("reject" | "suspect" | None, reason). ts and prev_ref timestamps in seconds or ms."""
+    pp = sbp - dbp
+    if sbp <= dbp or pp < 10 or not (60 <= sbp <= 260) or not (30 <= dbp <= 150):
+        return "reject", f"{sbp}/{dbp} is not a possible blood pressure (systolic must exceed diastolic by >= 10)"
+    prev_s, prev_d = prev_ref.get("sbp", 0) or 0, prev_ref.get("dbp", 0) or 0
+    confirms_prev = prev_s > 0 and abs(sbp - prev_s) < 15 and abs(dbp - prev_d) < 10
+    trusted = _trusted_of(prev_ref)
+    if trusted and trusted.get("sbp"):
+        t_now, t_old = _to_seconds(ts), _to_seconds(trusted.get("ts"))
+        hours = (t_now - t_old) / 3600.0 if (t_now and t_old) else 0.0
+        js, jd = sbp - trusted["sbp"], dbp - trusted["dbp"]
+        if 0 <= hours <= _CUFF_JUMP_H and (abs(js) >= _CUFF_JUMP_S or abs(jd) >= _CUFF_JUMP_D) and not confirms_prev:
+            return "suspect", (f"{sbp}/{dbp} is {js:+d}/{jd:+d} from the cuff {trusted['sbp']}/{trusted['dbp']} "
+                               f"{hours:.1f} h earlier")
+    unusual = not (80 <= sbp <= 190) or not (40 <= dbp <= 115) or not (20 <= pp <= 100)
+    if unusual and not confirms_prev:
+        return "suspect", f"{sbp}/{dbp} is an unusual reading (pulse pressure {pp})"
+    return None, None
 
 def _ref_read(adm_id):
     raw = _redis.get(f"ref:{adm_id}")
@@ -396,7 +446,7 @@ _HIDDEN_EST_KEYS = ("Estimated_sbp", "Estimated_dbp", "Estimated_map")
 # Top-level keys this service owns. Every other key in the output is the input packet's own field,
 # passed through exactly as received; ours are only added when the input does not have them.
 _OUTPUT_KEYS = {"status", "display", "error_code", "message", "confidence", "reading_count",
-                "alert", "sqi", "trending", "morphology_change", "window", "hemoglobin",
+                "alert", "sqi", "trending", "morphology_change", "window", "hemoglobin", "cuff_check",
                 "estimated_glucose", "elapsed_seconds", "target_seconds"}
 
 # A displayed estimate outside this range is not published as an estimate (the backend treats any
@@ -611,8 +661,27 @@ def _process_vitals(json_data):
                            f"reference kept from {prev_ref.get('timestamp')})."
             }
 
+        # Is this cuff believable? (see _cuff_check)
+        _cuff_ts = json_data.get("epochTime", 0)
+        _verdict, _why = _cuff_check(sys_val, dia_val, _cuff_ts, prev_ref) if CUFF_CHECK else (None, None)
+        if _verdict == "reject":
+            print(f"[REF]  Cuff REJECTED | admissionId={adm_id} | {_why}")
+            sys.stdout.flush()
+            return {
+                "status": "error",
+                "error_code": "CUFF_IMPLAUSIBLE",
+                "alert": "CHECK_CUFF",
+                "admissionId": adm_id,
+                "message": f"Cuff reading rejected: {_why}. Reference unchanged - please re-take a manual cuff."
+            }
+        if _verdict == "suspect":
+            _trusted = _trusted_of(prev_ref)
+        else:
+            _trusted = {"sbp": sys_val, "dbp": dia_val, "ts": _cuff_ts}
+
         # Store this as the ground truth for this patient
-        _ref_write(adm_id, sys_val, dia_val, json_data.get("epochTime", 0))
+        _ref_write(adm_id, sys_val, dia_val, _cuff_ts, check=_why if _verdict == "suspect" else None,
+                   trusted=_trusted)
         print(f"[REF]  Reference BP received | admissionId={adm_id} | SBP={sys_val} DBP={dia_val} | manual={_is_manual} changed={ref_changed}")
         sys.stdout.flush()
 
@@ -639,6 +708,17 @@ def _process_vitals(json_data):
 
         _session_write(adm_id, session)
 
+        if _verdict == "suspect":
+            print(f"[REF]  Cuff SUSPECT | admissionId={adm_id} | {_why}")
+            sys.stdout.flush()
+            return {
+                "status": "ignored",
+                "error_code": "CUFF_CHECK",
+                "alert": "CHECK_CUFF",
+                "admissionId": adm_id,
+                "message": (f"Reference BP for {adm_id} updated to {sys_val}/{dia_val}, but {_why} - please re-take "
+                            f"a manual cuff to confirm. Estimates carry the CHECK_CUFF alert until then.")
+            }
         return {
             "status": "ignored",
             "admissionId": adm_id,
@@ -886,15 +966,36 @@ def _process_vitals(json_data):
             sys.stdout.flush()
         alert_str = ("BP_MAY_HAVE_CHANGED" if chg_msg else "") if chg_live else win["alert"]
 
-        if chg_live and alert_str:
+        # the newest cuff (it may sit inside the re-anchor range and so not be the reference in use)
+        # and the pleth change the alert reads, measured since that cuff
+        lc = win.get("last_cuff") or {}
+        lc_s = int(round(lc["sbp"])) if lc.get("sbp") is not None else ref_sbp_i
+        lc_d = int(round(lc["dbp"])) if lc.get("dbp") is not None else ref_dbp_i
+        chg_s_i, chg_d_i = int(round(win.get("chg_sbp", 0.0))), int(round(win.get("chg_dbp", 0.0)))
+        a_dir = {1: "up", -1: "down"}.get(win.get("alert_dir"))
+        # cuff check: a suspect reference puts CHECK_CUFF on every value until a cuff confirms it
+        cuff_why = patient_ref.get("check") if CUFF_CHECK else None
+
+        if cuff_why:
+            if alert_str:
+                print(f"[ALERT] adm={adm_id} | {alert_str} superseded by CHECK_CUFF")
+            alert_str = "CHECK_CUFF"
+            final_status = "alert"
+            final_msg = (f"Please re-take a manual cuff: the reference {ref_sbp_i}/{ref_dbp_i} looks wrong "
+                         f"({cuff_why}). The estimate {sbp}/{dbp} is relative to it.")
+            print(f"[ALERT] adm={adm_id} | CHECK_CUFF | {cuff_why}")
+            sys.stdout.flush()
+        elif chg_live and alert_str:
             final_status = "alert"
             final_msg = chg_msg + " (latched until a new cuff)"
         elif alert_str:
             final_status = "alert"
-            final_msg = (f"v7 alert {win['alert']} {'raised' if win['alert_new'] else 'active'}: "
-                         f"15-min median {sbp}/{dbp} vs anchor cuff {ref_sbp_i}/{ref_dbp_i} "
-                         f"(latched until a new cuff).")
-            print(f"[ALERT] adm={adm_id} | v7_median={sbp}/{dbp} | cuff={ref_sbp_i}/{ref_dbp_i} | {win['alert']} | new={win['alert_new']}")
+            final_msg = (f"v7 alert {win['alert']} {a_dir or ''} {'raised' if win['alert_new'] else 'active'}: "
+                         f"pleth change {chg_s_i:+d}/{chg_d_i:+d} since the last cuff {lc_s}/{lc_d} "
+                         f"(reference in use {ref_sbp_i}/{ref_dbp_i}; shown {sbp}/{dbp}). Take a manual cuff "
+                         f"to confirm (latched until a new cuff).")
+            print(f"[ALERT] adm={adm_id} | shown={sbp}/{dbp} raw={win['sbp_raw']}/{win['dbp_raw']} | change={chg_s_i:+d}/{chg_d_i:+d} "
+                  f"| last cuff={lc_s}/{lc_d} ref={ref_sbp_i}/{ref_dbp_i} | {win['alert']} {a_dir} | new={win['alert_new']}")
             sys.stdout.flush()
         else:
             final_status = "success"
@@ -916,6 +1017,12 @@ def _process_vitals(json_data):
                 "trend": trend,
                 "reference_sbp": ref_sbp_i,
                 "reference_dbp": ref_dbp_i,
+                "last_cuff_sbp": lc_s,
+                "last_cuff_dbp": lc_d,
+                "reference_updated": bool(lc.get("anchored", True)),
+                "pleth_change_sbp": chg_s_i,
+                "pleth_change_dbp": chg_d_i,
+                "alert_direction": a_dir if win["alert"] else None,
                 "BP_ERROR": 0
             },
             "alert": alert_str,
@@ -928,6 +1035,9 @@ def _process_vitals(json_data):
             "pleth": {"PLETH": pleth_out},
             "message": final_msg
         }
+        if cuff_why:
+            final_payload["cuff_check"] = {"suspect": True, "reason": cuff_why,
+                                           "reference_sbp": ref_sbp_i, "reference_dbp": ref_dbp_i}
         if chg:
             final_payload["change_check"] = {
                 "suspected": chg["suspected"], "direction": chg["direction"], "score": chg["score"],

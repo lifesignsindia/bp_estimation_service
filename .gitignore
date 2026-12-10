@@ -83,3 +83,4 @@ _archive/data_dumps/root_ebp_readings.db
 
 # external data dump (large, regenerate with model_lab/build_dump.py)
 dump/
+test_pipeline/out/

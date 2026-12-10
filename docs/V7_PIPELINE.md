@@ -223,6 +223,25 @@ Two facts found on the way (2026-12-10):
 - Random baseline corrections alone move stable-interval accuracy between 62.5% and 76.8% on this
   data (65 admissions, 110 cuffs). Any difference under ~7 points on this scorecard is noise.
 
+### Whole-algorithm check (2026-12-10)
+
+`test_pipeline/compare_v7_configs.py` (paired bootstrap over admissions, 95% intervals) on the CIMS
+captures, against this branch:
+
+| change | stable: SBP+-15 and DBP+-10 | real moves: SBP+-15 | all slots: both |
+|---|---|---|---|
+| show 0% of v7's change (cuff only) | +12.2 [+2.8, +24.9] | -2.5 [-8.2, +1.6] | +8.4 [+1.8, +16.7] |
+| show 25% (`V7_SMOOTH_SHRINK=0.25`) | +7.6 [+1.6, +18.4] | -2.8 [-7.8, 0.0] | +4.6 [0.0, +11.3] |
+| **show 50% (prod)** | 71.5% | 45.8% | 53.7% (HOLD 68.7%) |
+| show 75% | -5.2 [-9.2, -2.4] | -2.8 [-12.3, +4.4] | -2.4 [-5.2, +0.1] |
+| show 100% | -12.6 [-21.3, -6.5] | -10.3 [-28.2, +4.6] | -6.9 [-12.3, -2.6] |
+| artifact-mask DSP (36a7b04) | +0.2 [-1.0, +2.2] | +0.4 [-2.6, +3.0] | 0.0, 27 more slots (+2.7%) |
+| probe shift on | +4.3 [-2.2, +11.8] | +5.6 [-0.1, +18.0] | +2.9 [-3.2, +9.9] |
+
+Real-move accuracy is flat (43-46%) whether 0%, 25%, 50% or 75% of v7's change is shown: on NISO101
+the change carries no tracking information, and showing more of it only adds error on stable
+patients. The alert (raw slot median) does not depend on the display setting.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR
@@ -329,7 +348,11 @@ python test_pipeline/test_v7_pipeline.py
 
 Runs `process_vitals` against fakeredis with real NISO101 epochs from
 `ebp_dashboard/pleth_capture`: one payload per slot, dropped bad epochs, payload shape, anchor
-rebuild, forced-alert latch and release.
+rebuild, forced-alert latch and release, cuff check, alert re-zero, probe shift.
+
+Accuracy on the real captures: `python test_pipeline/replay_eval_v7.py [--set KEY=VAL ...]`
+(scorecard vs the next cuff) and `python test_pipeline/compare_v7_configs.py --alt KEY=VAL`
+(is a change really better - paired bootstrap). Feature caches go to `test_pipeline/out/`.
 
 ## Image
 

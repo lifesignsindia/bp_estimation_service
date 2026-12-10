@@ -570,6 +570,49 @@ def run():
     check(not VS._ref_read(ADM)["check"] and bool(pub) and not any(o["alert"] == "CHECK_CUFF" or "cuff_check" in o for o in pub),
           "a confirming manual cuff clears CHECK_CUFF")
 
+    # ---- 13. probe shift: a held x4 jump in perfusion index is detected (shadow) / corrected (on)
+    class _DS(object):
+        def __init__(self): self.d = {}
+        def get(self, k): return self.d.get(k)
+        def setex(self, k, ttl, v): self.d[k] = v
+        def delete(self, k): self.d.pop(k, None)
+
+    def _boost(x, g=4.0):                     # same pulse shape, x4 pulse amplitude -> log PI +1.39
+        a = np.asarray(x, float)
+        return list(a.mean() + g * (a - a.mean()))
+
+    def _ps_run(mode, post_n):
+        E7.PROBE_SHIFT = mode
+        eng = E7.V7Engine(_DS())
+        tt, evs = 1790000000.0, []
+        for i in range(9):                    # cuff, 6 anchor epochs, 3 scored epochs
+            tt += 180
+            eng.score_epoch("PS", eps[i], 200.0, tt, 120, 80, 1790000000.0)
+        st0 = eng.load_state("PS")
+        for i in range(post_n):
+            tt += 180
+            evs.append(eng.score_epoch("PS", _boost(eps[9 + i]), 200.0, tt, 120, 80, 1790000000.0).get("probe_shift"))
+        tt += 180
+        evs.append(eng.score_epoch("PS", eps[12], 200.0, tt, 120, 80, 1790000000.0).get("probe_shift"))
+        return st0, eng.load_state("PS"), evs
+    try:
+        st0, st1, evs = _ps_run("shadow", 2)
+        check(evs[:2] == ["pending", "confirmed"] and st1["ps_n"] == 1 and st1["anchor_f"] == st0["anchor_f"],
+              "probe shift shadow: a held x4 PI jump is detected, the anchor is untouched")
+        st0, st1, evs = _ps_run("on", 2)
+        pre = np.median(np.asarray([p[1] for p in st0["ps_pre"]], float), 0)
+        post = np.median(np.asarray([E7.np.where(np.isnan(v), VS.v7_engine._feat_med, v) for v in
+                                     [np.asarray(E7.V.features_from_epoch(_boost(eps[9 + i]), fs_in=200.0)[0], float)
+                                      [VS.v7_engine._cols] for i in range(2)]], float), 0)
+        moved = np.asarray(st1["anchor_f"], float) - np.asarray(st0["anchor_f"], float)
+        check(evs[:2] == ["pending", "confirmed"] and np.allclose(moved, post - pre, atol=1e-6),
+              "probe shift on: the anchor features move by the step (median after - median before)")
+        st0, st1, evs = _ps_run("on", 1)
+        check(evs[:2] == ["pending", "transient"] and st1["anchor_f"] == st0["anchor_f"] and st1["ps_n"] == 0,
+              "probe shift: a one-epoch jump that does not hold is transient and changes nothing")
+    finally:
+        E7.PROBE_SHIFT = "shadow"
+
     print("\n%d checks failed" % len(fails) if fails else "\nALL CHECKS PASSED")
     return 1 if fails else 0
 

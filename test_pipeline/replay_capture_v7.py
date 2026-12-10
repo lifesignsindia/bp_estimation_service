@@ -214,7 +214,7 @@ def main():
                 w.writerow([adm, ist(s0), ist(s1), d["status"], d.get("confidence"), d.get("alert"),
                             v7s, v7d, rs, rd,
                             (v7s - rs) if (v7s is not None and rs) else "", (v7d - rd) if (v7d is not None and rd) else "",
-                            oe_s, oe_d, win.get("good_epochs"), win.get("epochs"), d.get("hemoglobin", ""), d.get("estimated_glucose", ""),
+                            oe_s, oe_d, win.get("good_epochs"), win.get("epochs"), d.get("estimated_hemoglobin", ""), d.get("estimated_glucose", ""),
                             nxt[1][0] if nxt else "", nxt[1][1] if nxt else "",
                             round((nxt[0] - s1) / 60) if nxt else "",
                             (abs(v7s - nxt[1][0]) <= 15) if (nxt and v7s is not None) else "",

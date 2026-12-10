@@ -396,7 +396,7 @@ _HIDDEN_EST_KEYS = ("Estimated_sbp", "Estimated_dbp", "Estimated_map")
 # Top-level keys this service owns. Every other key in the output is the input packet's own field,
 # passed through exactly as received; ours are only added when the input does not have them.
 _OUTPUT_KEYS = {"status", "display", "error_code", "message", "confidence", "reading_count",
-                "alert", "sqi", "trending", "morphology_change", "window", "hemoglobin",
+                "alert", "sqi", "trending", "morphology_change", "window", "estimated_hemoglobin",
                 "estimated_glucose", "elapsed_seconds", "target_seconds"}
 
 # A displayed estimate outside this range is not published as an estimate (the backend treats any
@@ -840,7 +840,7 @@ def _process_vitals(json_data):
                             f"15-minute value (anchor {res['calibrating'] or 'built'}).")
             }
             if hb_pred != "N/A" and hb_pred is not None:
-                cal_payload["hemoglobin"] = hb_pred
+                cal_payload["estimated_hemoglobin"] = hb_pred
             if glu_pred != "N/A" and glu_pred is not None:
                 cal_payload["estimated_glucose"] = glu_pred
             print(f"[RT_LOG] Admission: {adm_id} | v7 CALIBRATING: cuff {c_s}/{c_d} | Hb: {hb_pred} | Glu: {glu_pred}")
@@ -934,7 +934,7 @@ def _process_vitals(json_data):
                 "signals": chg["z"], "reversion": chg["reversion"], "mode": chg["mode"],
                 "message": chg_msg}
         if win["hb"] is not None:
-            final_payload["hemoglobin"] = win["hb"]
+            final_payload["estimated_hemoglobin"] = win["hb"]
         if win["glucose"] is not None:
             final_payload["estimated_glucose"] = win["glucose"]
         print(f"[RT_LOG] Admission: {adm_id} | v7 15-min: {sbp}/{dbp} | Hb: {win['hb']} | Glu: {win['glucose']} | {final_status}")

@@ -48,3 +48,14 @@
 
 ## Engine fixes alone
 Prod model A, engine fixes OFF vs ON, scored with a paired bootstrap on the same replay. These are correctness fixes, so they ship unless false alerts rise by more than 2 or `all_both` drops with a CI entirely below 0.
+
+## Addendum (after the first run, same day)
+- **Anchor window.** It was first run at 1 h. The replay showed 1 h dropped 26% of published slots: anchors took a median 24 min to build, but 6 of 52 took more than 3 h. The default was changed to 3 h, a choice based on slot cost and not on accuracy. Everything was re-run at 3 h.
+- **Re-anchor fix.** A cuff now always re-anchors after a failed anchor window. The test suite caught this gap. Everything was re-run with the fix.
+- **Final result** (`test_pipeline/out/fold_eval_final.txt`):
+  - P1: +6.6 [+0.4, +14.2]
+  - P2: false 17 -> 16
+  - P3: confirmed 3 -> 3
+  - P4: slots 889 / 959 = 93%
+  - **PASS.**
+- **Secondary.** The leave-one-patient-out tracking correlation on the training pairs is weaker for C (0.12 vs 0.37). On the replay, the gain is on stable intervals.

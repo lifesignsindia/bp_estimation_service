@@ -273,6 +273,62 @@ GroupKFold corr +0.09 vs +0.26 for the v8 hand-made features), and on NISO101 ev
 VitalDB corr -0.13, VitalDB+MIMIC -0.20, VitalDB + other NISO101 patients +0.01; all with MAE above
 HOLD (13.6-15.0 vs 11.7).
 
+### v7.1: feature bug fixes, engine fixes, retrain (2026-12-10)
+
+**Feature bugs found (bpv4.0)**, measured on 5,644 gated CIMS epochs:
+- **Diastolic point.**
+  - When the diastolic wave was only a shoulder, the fallback took the maximum curvature of the whole tail, which landed on the next beat's foot.
+  - The timing came out bimodal: 0.15-0.40 of a beat (real) against 0.60-0.75 (wrong), with about 2/3 of epochs wrong.
+  - 17% of adjacent epochs flipped between the two. When they did, `stiffness_idx` moved 50x more and v7's epoch SBP moved 8.9 vs 5.1 mmHg.
+- **Notch gate.** It did almost nothing, because `find_peaks` always returns a curvature maximum: 0.3% of epochs were rejected.
+- **APG waves.**
+  - "a" was the first second-derivative peak found, so a small early bump gave `apg_b_a` values of +-8.
+  - Missing c/d/e waves counted as 0, so `aging_index` depended on which waves happened to be detected. The detected set changed in 20% of adjacent epochs.
+- **Duplicate inputs.** `ri` = aix + 1, `si_crest` = 0.1 / crest_time, `stiffness_idx` = 1 / dvp_time, so a single fiducial error counted twice.
+
+**bpv4.1 fixes** (`FEATURE_VERSION`):
+- **Diastolic point.** It is now the first concave-down second-derivative minimum after the notch, within 80% of the beat. The timing is unimodal at 0.15-0.50 of a beat, and the median adjacent-epoch change is 11 ms.
+- **Notch.** It needs second-derivative prominence of at least 0.01 of the a-wave. That is the break in a label-free histogram of 1,214 beats. The gate now rejects 5.8%.
+- **APG.** "a" is the largest upstroke peak, then b-c-d-e follow strictly in time order. `apg_b_a` now runs -1.37..-0.23 (1st-99th percentile). `aging_index` is NaN unless c, d and e are all found, which leaves the shadow change check on `apg_b_a` + HR.
+- **Epoch guards.**
+  - Reject the epoch when neither polarity puts the systolic peak in the first half of the beat. Real NISO101 polarity is clear: the margin between the two orientations is at least 0.13 in 99.5% of epochs.
+  - Reject it when beat intervals alternate short/long (diastolic waves counted as beats). Not seen on real data: the short/long ratio has a median of 0.95.
+
+**v7.1.0 model** (`models/v7`, `test_pipeline/train_v7.py`):
+- **Inputs.** 12 inputs: v7.0 minus `ri`, `si_crest`, `stiffness_idx` and `aging_index`. The gate core is `aix` and `ipa`.
+- **Recipe.** The same recipe as v7.0.0, applied to features recomputed from the raw waveforms (`build_train_features.py`):
+  - CIMS from `model_lab/_scratch/cims_raw_cache.pkl`;
+  - Siddaganga from `ebp_dashboard/pleth_capture`, since the old root `pleth_capture/` is gone.
+- **NaN fill.** Medians of the NISO101 training epochs, where v7.0.0 used MIMIC.
+- **Version check.** The engine refuses a model whose `feature_version` differs from `bpv4_features.FEATURE_VERSION`.
+
+**Validation.**
+- The pass mark was committed before training: `test_pipeline/RETRAIN_V71_PREREG.md`, run with `test_pipeline/fold_eval_v71.py`.
+- 52 of the 65 replay admissions are also training patients, so prod v7.0.0's replay score is partly in-sample.
+- The comparison therefore uses 5 patient folds: each fold's admissions are replayed with a model trained without them. The control (B) uses the same recipe on bpv4.0 features. The engine fixes are on for both.
+
+| | B (v7.0 recipe, bpv4.0) | C (v7.1) | C - B |
+|---|---|---|---|
+| held-out folds, all slots SBP+-15 & DBP+-10 | 56.6% | 63.2% | +6.6 [+0.4, +14.2] |
+| held-out: stable / real-move SBP+-15 | 74.7 / 49.7 | 83.0 / 50.3 | +8.2 / +0.7 |
+| held-out alerts confirmed / false | 3 / 17 | 3 / 16 | |
+| published slots | 959 | 889 | 93% |
+| all-patient models (in-sample), all slots | 53.0% | 57.5% | +4.5 [-0.2, +9.8] |
+| all-patient models, alerts confirmed / false | 5 / 24 | 2 / 17 | |
+
+PASSED all four pass-mark tests. Read the gain carefully:
+- **Source.** It comes from less noise on stable patients, not from tracking. Real-move accuracy is flat. On the CIMS training pairs with each patient held out, the predicted-vs-true ΔSBP correlation fell from 0.37 to 0.12.
+- **Expected live accuracy.** About 57.5% for the shipped all-patient model. Both recipes score lower trained on all patients than in folds, because larger training sets give larger deltas. Prod v7.0.0 scores 53.3% on the same replay.
+- **Still below HOLD.** All versions remain below simply holding the last cuff (67.8%).
+
+**Engine fixes** (`v7_engine.py`):
+- **Anchor window.** Only good epochs within `V7_ANCHOR_MAX_SEC` (3 h) of the first epoch after the cuff build the anchor. If the window closes, 3 or more epochs build it anyway; fewer gives no anchor until the next cuff, and any new cuff then anchors (`NO_ANCHOR`). On the replay, half of the anchors are built within 24 min, but 6 of 52 took more than 3 h. A 1 h window dropped 26% of published slots, which is why it was changed to 3 h after the replay.
+- **Silence.** It is measured from the last epoch that produced features. Flat packets used to keep an open slot alive for hours, and it was then published late.
+- **Breach chain.** A dropped slot, or wall-clock slots with no scored epoch, now break the consecutive-breach chain (and decay the run), so an alert can no longer latch on two breaching slots hours apart.
+- **State stamp.** Redis state carries `model_id` (version | feature version | inputs). State from another model rebuilds the anchor and keeps the cuffs.
+- **Sample-rate check** (`V7_RATE_CHECK`, `RATE_MISMATCH`). The pleth HR at the assumed rate must be within 0.70-1.45x the NISO101 device PR. A 120 Hz packet read as 200 Hz gives 1.67x. On 2,899 matched good CIMS epochs the median ratio is 1.01, and about 1% fall outside. An epoch at a different rate from the anchor's is also not scored.
+- **Effect** (prod v7.0.0 model, old engine vs new): slots 995 -> 959, all slots 53.7 -> 53.3% [-3.3, +2.5], alerts confirmed 4 -> 5, false 20 -> 18.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR
@@ -350,6 +406,8 @@ next to `ref:{adm}` so pods and restarts share it.
 | `V7_SMOOTH_ALPHA` / `V7_SMOOTH_SHRINK` | 0.25 / 0.5 | EMA weight per GOOD epoch / share of v7's change shown |
 | `V7_CHANGE_CHECK` | shadow | change check: `shadow` (report only), `live` (drives the alert), `off` |
 | `V7_CHANGE_THRESHOLD` / `V7_CHANGE_PERSIST` | 2.1 / 2 | change score needed / consecutive slots |
+| `V7_ANCHOR_MAX_SEC` / `V7_ANCHOR_MIN_LATE` | 10800 / 3 | anchor window after the cuff / good epochs that still build a late anchor |
+| `V7_RATE_CHECK` | 1 | pleth HR vs device PR (0.70-1.45x) and anchor-rate check (0 = off) |
 
 ## Decisions taken (2026-09-03)
 
@@ -379,11 +437,14 @@ python test_pipeline/test_v7_pipeline.py
 
 Runs `process_vitals` against fakeredis with real NISO101 epochs from
 `ebp_dashboard/pleth_capture`: one payload per slot, dropped bad epochs, payload shape, anchor
-rebuild, forced-alert latch and release, cuff check, alert re-zero, probe shift.
+rebuild, forced-alert latch and release, cuff check, alert re-zero, probe shift, anchor window,
+silence with flat packets, breach chain, model stamp, sample-rate check.
 
 Accuracy on the real captures: `python test_pipeline/replay_eval_v7.py [--set KEY=VAL ...]`
 (scorecard vs the next cuff) and `python test_pipeline/compare_v7_configs.py --alt KEY=VAL`
-(is a change really better - paired bootstrap). Feature caches go to `test_pipeline/out/`.
+(is a change really better - paired bootstrap). Feature caches go to `test_pipeline/out/`, one per
+feature version (`replay_feat_cache_<FEATURE_VERSION>.pkl`). Retrain: `build_train_features.py` then
+`train_v7.py`; patient-held-out comparison: `fold_eval_v71.py`.
 
 ## Image
 

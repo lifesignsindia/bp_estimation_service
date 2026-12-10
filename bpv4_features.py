@@ -50,6 +50,25 @@ BEAT_LEN = 250
 MIN_BEATS = 5
 CORR_MIN = 0.80
 
+# bpv4.1 (2026-12-10) - fiducial fixes; any model trained on bpv4.0 features must be retrained.
+#   * diastolic point = first concave-down minimum of the 2nd derivative after the notch, inside 80% of
+#     the beat. The old shoulder fallback (max curvature of the whole tail) landed on the NEXT beat's
+#     foot in ~2/3 of CIMS epochs, and 17% of consecutive epochs flipped between the two answers.
+#   * a notch must stand out: its 2nd-derivative peak needs prominence >= NOTCH_MIN_PROM of the beat's
+#     largest |2nd derivative| and must be concave-up. Before, find_peaks always returned something and
+#     the "notch found" gate rejected 0.3% of epochs. 0.01 is the break in the prominence histogram of
+#     1,214 CIMS beats (5% pile up below it), chosen without BP labels.
+#   * APG: a = the largest 2nd-derivative peak on the upstroke, then b-c-d-e in time order (the first
+#     peak found used to be taken as a, so apg_b_a hit +-8). aging_index is NaN unless c, d and e are all
+#     found (missing waves were counted as 0, so its level depended on which waves were detected).
+#   * an epoch is rejected when neither polarity puts the systolic peak in the first half of the beat,
+#     or when the beat intervals alternate short/long (a diastolic wave counted as a beat).
+FEATURE_VERSION = "bpv4.1"
+NOTCH_MIN_PROM = 0.01
+DIA_MAX_FRAC = 0.80
+POL_MAX_POS = 0.50
+ALT_IBI_RATIO = 0.70
+
 NAMES = ["crest_time", "dvp_time", "stiffness_idx", "si_crest", "pulse_width_50", "pulse_width_25",
          "pulse_width_75", "aix", "ri", "ipa", "max_upstroke", "upstroke_ratio",
          "apg_b_a", "apg_c_a", "apg_d_a", "apg_e_a", "aging_index",
@@ -119,7 +138,14 @@ def ensemble_beat(sig, fs=FS):
 
 
 def fiducials(beat):
-    """(systolic peak, dicrotic notch, diastolic peak) indices; notch/diastolic may be None."""
+    """(systolic peak, dicrotic notch, diastolic point) indices; notch/diastolic may be None.
+
+    notch      the strongest concave-up 2nd-derivative peak 10-70% of the way through the post-systolic
+               segment, kept only if its prominence is >= NOTCH_MIN_PROM of the beat's max |2nd deriv|;
+               else a true local minimum of the waveform there.
+    diastolic  the first concave-down local minimum of the 2nd derivative after the notch and before
+               DIA_MAX_FRAC of the beat: the top of the diastolic wave whether it is a peak or a shoulder.
+    """
     sys_i = int(np.argmax(beat))
     post = beat[sys_i:]
     n = len(post)
@@ -130,14 +156,18 @@ def fiducials(beat):
         return sys_i, None, None
     seg = post[lo:hi]
     amp = float(np.max(beat) - np.min(beat)) + 1e-9
+    d2b = _sg(beat, 2)
+    a_scale = float(np.max(np.abs(d2b))) + 1e-12
     notch = None
     w = min(len(seg) if len(seg) % 2 else len(seg) - 1, 9)
     if w >= 5:
         try:
             d2 = savgol_filter(seg, w, 2, deriv=2)
-            c, _ = find_peaks(d2)
+            c, pr = find_peaks(d2, prominence=0)
             if len(c):
-                notch = lo + int(c[np.argmax(d2[c])])
+                j = int(np.argmax(d2[c]))
+                if pr["prominences"][j] >= NOTCH_MIN_PROM * a_scale and d2[c[j]] > 0:
+                    notch = lo + int(c[j])
         except Exception:
             notch = None
     if notch is None:
@@ -145,24 +175,13 @@ def fiducials(beat):
         if len(c):
             notch = lo + int(c[np.argmax(pr["prominences"])])
     dia = None
-    if notch is not None and notch + 3 < n:
-        tail = post[notch:]
-        c, pr = find_peaks(tail, prominence=0.002 * amp)
-        if len(c):
-            dia = notch + int(c[np.argmax(pr["prominences"])])
-        else:
-            # At the finger the diastolic wave is often a SHOULDER, not a true local maximum.
-            # Take the point of maximum upward curvature in the tail -- the standard fallback --
-            # rather than discarding the feature (which made dvp_time/stiffness_idx 100% NaN).
-            if len(tail) >= 7:
-                w = min(len(tail) if len(tail) % 2 else len(tail) - 1, 9)
-                try:
-                    cur = savgol_filter(tail, w, 2, deriv=2)
-                    k = int(np.argmax(cur))
-                    if 1 <= k < len(tail) - 1:
-                        dia = notch + k
-                except Exception:
-                    dia = None
+    if notch is not None:
+        a0, a1 = sys_i + notch + 2, int(DIA_MAX_FRAC * len(beat))
+        if a1 - a0 >= 3:
+            c, _ = find_peaks(-d2b[a0:a1])
+            c = [k for k in c if d2b[a0 + k] < 0]
+            if c:
+                dia = a0 + int(c[0]) - sys_i
     return sys_i, (sys_i + notch if notch is not None else None), (sys_i + dia if dia is not None else None)
 
 
@@ -183,6 +202,11 @@ def auto_polarity(sig, fs=FS):
     off the wrong fiducial. A real pulse rises fast and decays slowly, so the correct orientation is
     the one whose peak sits EARLY in the cycle.
     """
+    return _orient(sig, fs)[0]
+
+
+def _orient(sig, fs=FS):
+    """(oriented signal, position of its systolic peak as a fraction of the beat, or None)."""
     x = np.asarray(sig, float)
     best, best_pos = x, None
     for cand in (x, -x):
@@ -192,16 +216,23 @@ def auto_polarity(sig, fs=FS):
         pos = int(np.argmax(b)) / len(b)
         if best_pos is None or pos < best_pos:
             best, best_pos = cand, pos
-    return best
+    return best, best_pos
 
 
 def features(sig, fs=FS, auto_pol=True):
     """-> (feature vector, quality vector) or (None, None)."""
     if auto_pol:
-        sig = auto_polarity(sig, fs=fs)
+        sig, pos = _orient(sig, fs=fs)
+        if pos is None or pos > POL_MAX_POS:
+            return None, None          # no orientation gives an early systolic peak: not a clean pulse
     beat, nb, tc, ibis = ensemble_beat(sig, fs=fs)
     if beat is None:
         return None, None
+    if len(ibis) >= 6:
+        m = 2 * (len(ibis) // 2)
+        e_, o_ = float(np.mean(ibis[0:m:2])), float(np.mean(ibis[1:m:2]))
+        if min(e_, o_) / (max(e_, o_) + 1e-9) < ALT_IBI_RATIO:
+            return None, None          # short/long alternation: diastolic waves counted as beats
     dur = float(np.mean(ibis)) if len(ibis) else 0.8
     t = np.linspace(0, dur, len(beat))
     amp = float(beat.max() - beat.min()) + 1e-9
@@ -232,14 +263,26 @@ def features(sig, fs=FS, auto_pol=True):
     _pmin = 0.02 * (np.max(np.abs(seg2)) + 1e-12)
     pk, _ = find_peaks(seg2, prominence=_pmin)
     tr, _ = find_peaks(-seg2, prominence=_pmin)
-    a_w = float(seg2[pk[0]]) if len(pk) else float(np.max(seg2))
-    b_w = float(seg2[tr[0]]) if len(tr) else float(np.min(seg2))
-    c_w = float(seg2[pk[1]]) if len(pk) > 1 else np.nan
-    d_w = float(seg2[tr[1]]) if len(tr) > 1 else np.nan
-    e_w = float(seg2[pk[2]]) if len(pk) > 2 else np.nan
-    den = a_w if abs(a_w) > 1e-9 else np.nan
+    # bpv4.1: a = the LARGEST 2nd-derivative peak on the upstroke (foot -> systolic peak), then b, c, d,
+    # e strictly in time order after it. bpv4.0 took the first peak/trough found, so a small early bump
+    # became "a" (apg_b_a reached +-8 instead of ~-1) and c/d/e could precede b.
+    ai = int(np.argmax(d2[:max(sys_i, 2) + 1]))
+    a_w = float(d2[ai])
+
+    def _after(idx, t):
+        idx = idx[idx > t]
+        return int(idx[0]) if len(idx) else None
+    bi = _after(tr, ai)
+    ci = _after(pk, bi) if bi is not None else None
+    di = _after(tr, ci) if ci is not None else None
+    ei = _after(pk, di) if di is not None else None
+    b_w = float(seg2[bi]) if bi is not None else (float(np.min(seg2[ai:])) if ai < len(seg2) else np.nan)
+    c_w = float(seg2[ci]) if ci is not None else np.nan
+    d_w = float(seg2[di]) if di is not None else np.nan
+    e_w = float(seg2[ei]) if ei is not None else np.nan
+    den = a_w if a_w > 1e-9 else np.nan
     b_a, c_a, d_a, e_a = (b_w / den, c_w / den, d_w / den, e_w / den) if den == den else (np.nan,) * 4
-    aging = ((b_w - (c_w if c_w == c_w else 0) - (d_w if d_w == d_w else 0) - (e_w if e_w == e_w else 0)) / den) if den == den else np.nan
+    aging = ((b_w - c_w - d_w - e_w) / den) if (den == den and c_w == c_w and d_w == d_w and e_w == e_w) else np.nan
 
     hr = float(60.0 / dur) if dur > 1e-6 else np.nan
     rmssd = float(np.sqrt(np.mean(np.diff(ibis) ** 2))) if len(ibis) > 2 else np.nan

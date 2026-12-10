@@ -160,6 +160,11 @@ except Exception as _e:
 sys.stdout.flush()
 
 
+# The history outlives the 24-h reference: with one cuff a day, gaps of just over 24 h are normal and
+# must not reset the patient to "first cuff" (the model then almost never alerts).
+_CH_TTL = int(os.getenv("CUFF_HISTORY_TTL", str(14 * 86400)))
+
+
 def _cuff_history_add(adm_id, ts_s, sbp, dbp):
     """Append an accepted cuff to the admission's history (oldest first) -> (history, is_repeat).
     A cuff identical to the newest stored one is not added (the model was trained on value changes)."""
@@ -170,7 +175,7 @@ def _cuff_history_add(adm_id, ts_s, sbp, dbp):
     h.append([float(ts_s or 0), float(sbp), float(dbp)])
     h.sort(key=lambda r: r[0])
     h = h[-_CH.MAX_HIST:]
-    _redis.setex(f"cuffhist:{adm_id}", cfg.REDIS_REF_TTL, json.dumps(h))
+    _redis.setex(f"cuffhist:{adm_id}", _CH_TTL, json.dumps(h))
     return h, False
 
 

@@ -361,7 +361,7 @@ Rules:
 - A reading 1-4 mmHg off, which the pipeline treats as a duplicate for the reference, still counts as a new cuff for the history.
 - Every value carries a `cuff_history` block when the mode is not `off`.
 
-The history lives in Redis `cuffhist:<admissionId>`, with the same TTL as the reference.
+The history lives in Redis `cuffhist:<admissionId>` for 14 days after the last cuff (`CUFF_HISTORY_TTL`), longer than the 24-h reference, so a daily cuff taken just over 24 h later still has its history.
 
 **Features:**
 - SBP, DBP, pulse pressure;

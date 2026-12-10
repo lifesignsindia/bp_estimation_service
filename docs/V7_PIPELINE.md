@@ -329,6 +329,24 @@ PASSED all four pass-mark tests. Read the gain carefully:
 - **Sample-rate check** (`V7_RATE_CHECK`, `RATE_MISMATCH`). The pleth HR at the assumed rate must be within 0.70-1.45x the NISO101 device PR. A 120 Hz packet read as 200 Hz gives 1.67x. On 2,899 matched good CIMS epochs the median ratio is 1.01, and about 1% fall outside. An epoch at a different rate from the anchor's is also not scored.
 - **Effect** (prod v7.0.0 model, old engine vs new): slots 995 -> 959, all slots 53.7 -> 53.3% [-3.3, +2.5], alerts confirmed 4 -> 5, false 20 -> 18.
 
+### The objective: the next cuff, at least 15 min ahead (2026-12-10)
+
+`python test_pipeline/ahead_eval.py [--lead 900]` scores the last value published at least 15 min before each next cuff against that cuff (SBP ±15 and DBP ±10), plus alerts raised by then. The CIMS replay has 75 intervals: 51 stable and 24 real moves (16 of them with SBP ≥ 15).
+
+| | stable | real moves | all | right SBP direction | alerts: moves caught / on stable |
+|---|---|---|---|---|---|
+| HOLD (cuff in use) | 100% | 4% | 69.3% | - | - |
+| prod v7.0.0 | 78% | 21% | 60.0% | 5/16 | 4/24 · 12/51 |
+| v7.1 held-out | 82% | 21% | 62.7% | 5/16 | 3/24 · 12/51 |
+| v7.1 shipped | 78% | 25% | 61.3% | 4/16 | 2/24 · 11/51 |
+| v7.1 shipped + patient prior 0.5 | 80% | 33% | 65.3% | 6/16 | 2/24 · 11/51 |
+
+**v7 does not meet the objective, before or after the retrain:**
+- 15 min out, the estimate sits within about 5 mmHg of the cuff in use. On moves of 36-49 mmHg it moved about 2-4 mmHg.
+- Its real-move hits are mostly small moves that the ±15 band absorbs.
+- It points the right way on 5 of 16 SBP moves, below a coin flip.
+- Alerts fire on 24% of stable intervals but catch only 13% of real moves, so they are anti-informative.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

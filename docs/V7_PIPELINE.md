@@ -267,6 +267,12 @@ real moves: SBP change corr +0.03 (permutation p 0.27), direction 59% on real mo
 than predicting the mean (18.6 vs 15.7). The embedding does read NISO101 pulses (heart rate across
 48 patients: corr 0.84), so the setup is sound - it simply does not carry BP change on this device.
 
+Trained on public data the same day (VitalDB 525 cases / 3,016 interval pairs, + MIMIC-II 3,412 record
+pairs; plan fixed before fitting): the embedding carries little BP change even in-domain (VitalDB
+GroupKFold corr +0.09 vs +0.26 for the v8 hand-made features), and on NISO101 every model fails -
+VitalDB corr -0.13, VitalDB+MIMIC -0.20, VitalDB + other NISO101 patients +0.01; all with MAE above
+HOLD (13.6-15.0 vs 11.7).
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

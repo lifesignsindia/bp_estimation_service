@@ -613,6 +613,23 @@ def run():
     finally:
         E7.PROBE_SHIFT = "shadow"
 
+    # ---- 14. patient prior: pull toward the patient's mean cuff, capped and guarded ----------
+    pr = E7.V7Engine._prior
+    st = {"anchor_s": 150.0, "anchor_d": 90.0, "cuff_hist": [[110.0, 70.0], [150.0, 90.0]]}
+    check(pr(st) == [0.0, 0.0], "patient prior is off by default (V7_PATIENT_PRIOR=0)")
+    E7.PATIENT_PRIOR = 0.5
+    try:
+        st = {"anchor_s": 130.0, "anchor_d": 80.0, "cuff_hist": [[110.0, 70.0], [130.0, 80.0]]}
+        check(pr(st) == [-5.0, -2.5], "patient prior 0.5: cuff 130/80, patient mean 120/75 -> pull -5/-2.5")
+        st = {"anchor_s": 135.0, "anchor_d": 80.0, "cuff_hist": [[95.0, 60.0], [135.0, 80.0]]}
+        check(pr(st) == [-10.0, -5.0], "patient prior: pull capped at 10 mmHg")
+        st = {"anchor_s": 150.0, "anchor_d": 90.0, "cuff_hist": [[110.0, 70.0], [150.0, 90.0]]}
+        check(pr(st) == [0.0, 0.0], "patient prior never pulls a reading >= 140 down")
+        st = {"anchor_s": 120.0, "anchor_d": 80.0, "cuff_hist": [[120.0, 80.0]]}
+        check(pr(st) == [0.0, 0.0], "patient prior needs at least 2 cuffs")
+    finally:
+        E7.PATIENT_PRIOR = 0.0
+
     print("\n%d checks failed" % len(fails) if fails else "\nALL CHECKS PASSED")
     return 1 if fails else 0
 

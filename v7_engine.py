@@ -110,6 +110,15 @@ ALERT_REZERO  = os.getenv("V7_ALERT_REZERO", "1").strip().lower() not in ("0", "
 PROBE_SHIFT   = os.getenv("V7_PROBE_SHIFT", "shadow").strip().lower()
 PROBE_SHIFT_T = float(os.getenv("V7_PROBE_SHIFT_T", "1.13"))
 PS_PRE, PS_POST, PS_GAP = 3, 2, 1200
+# Patient prior (2026-12-10). The displayed level moves V7_PATIENT_PRIOR of the way from the reference
+# in use toward the mean of this patient's cuffs (>= 2 cuffs), capped at PRIOR_CAP mmHg, and never
+# pulls a reading >= 140 down or <= 90 up. A STATISTICAL prior (BP away from a patient's usual level
+# tends to come back) - not pleth: it is reported as prior_sbp/prior_dbp and never feeds the alert.
+# 608 NISO101 cuff intervals (75 patients): next-cuff SBP+-15 and DBP+-10 64.0% -> 67.9% at 0.5
+# (+3.9, 95% CI +1.8..+6.1); on deteriorating patients (moving away from their mean) MAE 28.7 -> 31.1.
+# 0 = off (default).
+PATIENT_PRIOR = float(os.getenv("V7_PATIENT_PRIOR", "0"))
+PRIOR_CAP     = float(os.getenv("V7_PRIOR_CAP", "10"))
 TREND_HIST    = 5                                             # slots kept for the trend field
 
 _CORE = ["aix", "ri", "ipa", "dvp_time", "stiffness_idx"]     # all-NaN together <=> no notch
@@ -140,6 +149,7 @@ def _fresh_state():
         alert_dir=0,                  # +1 / -1: direction of the latched alert
         ps_pre=[], ps_pend=None,      # probe shift: last good epochs [log PI, features, ts]; open candidate
         ps_n=0,                       # confirmed probe shifts since the anchor
+        cuff_hist=[],                 # [sbp, dbp] of the patient's cuffs (patient prior)
     )
 
 
@@ -260,7 +270,7 @@ class V7Engine(object):
             alert=s["alert"], alert_new=alert_new, run=s["run"],
             alert_dir=(s.get("alert_dir") or None) if s["alert"] else None,
             chg_sbp=round(chg_s, 1), chg_dbp=round(chg_d, 1), last_cuff=s.get("last_cuff"),
-            probe_shifts=s.get("ps_n", 0),
+            probe_shifts=s.get("ps_n", 0), prior=[round(v, 1) for v in self._prior(s)],
             change=self._change(s, vals),
         )
 
@@ -298,14 +308,28 @@ class V7Engine(object):
                     reversion={1: "up", -1: "down"}.get(rev), mode=C.MODE)
 
     @staticmethod
+    def _prior(s):
+        """Patient-prior pull [sbp, dbp] on the displayed level (see PATIENT_PRIOR); [0, 0] when off."""
+        h = s.get("cuff_hist") or []
+        if PATIENT_PRIOR <= 0 or len(h) < 2 or s.get("anchor_s") is None:
+            return [0.0, 0.0]
+        a_s, a_d = s["anchor_s"], s["anchor_d"]
+        p_s = float(np.clip(PATIENT_PRIOR * (np.mean([x[0] for x in h]) - a_s), -PRIOR_CAP, PRIOR_CAP))
+        p_d = float(np.clip(PATIENT_PRIOR * (np.mean([x[1] for x in h]) - a_d), -PRIOR_CAP, PRIOR_CAP))
+        if (a_s >= 140 and p_s < 0) or (a_s <= 90 and p_s > 0):
+            return [0.0, 0.0]          # never make a high reading look lower, or a low one higher
+        return [p_s, p_d]
+
+    @staticmethod
     def _shown(s, raw_s, raw_d):
-        """The value to publish: anchor + SHRINK * (EMA - anchor) when smoothing is on and the EMA
-        has seen a GOOD epoch, else the raw slot median."""
+        """The value to publish: anchor + patient prior + SHRINK * (EMA - anchor) when smoothing is on
+        and the EMA has seen a GOOD epoch, else the raw slot median + patient prior."""
         e = s.get("ema")
+        p = V7Engine._prior(s)
         if SMOOTH and e is not None:
-            return (s["anchor_s"] + SMOOTH_SHRINK * (e[0] - s["anchor_s"]),
-                    s["anchor_d"] + SMOOTH_SHRINK * (e[1] - s["anchor_d"]))
-        return raw_s, raw_d
+            return (s["anchor_s"] + p[0] + SMOOTH_SHRINK * (e[0] - s["anchor_s"]),
+                    s["anchor_d"] + p[1] + SMOOTH_SHRINK * (e[1] - s["anchor_d"]))
+        return raw_s + p[0], raw_d + p[1]
 
     @staticmethod
     def trend(s):
@@ -369,6 +393,7 @@ class V7Engine(object):
                                       anchored=bool(outside))
                 # any new cuff answers "take a cuff": the change check is retired and restarts
                 s["cuffs_seen"] = (s.get("cuffs_seen", []) + [float(ref_sbp)])[-20:]
+                s["cuff_hist"] = (s.get("cuff_hist", []) + [[float(ref_sbp), float(ref_dbp or 0)]])[-20:]
                 s["chg"], s["chg_since"], s["chg_run"], s["chg_dir"] = "", None, 0, 0
                 if outside:
                     # first cuff, or outside the range: rebuild the model anchor from scratch and

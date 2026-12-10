@@ -1023,6 +1023,10 @@ def _process_vitals(json_data):
                 "pleth_change_sbp": chg_s_i,
                 "pleth_change_dbp": chg_d_i,
                 "alert_direction": a_dir if win["alert"] else None,
+                # patient prior (V7_PATIENT_PRIOR): statistical pull toward the patient's mean cuff
+                # already included in estimated_*; not pleth, never part of the alert
+                "prior_sbp": int(round((win.get("prior") or [0, 0])[0])),
+                "prior_dbp": int(round((win.get("prior") or [0, 0])[1])),
                 "BP_ERROR": 0
             },
             "alert": alert_str,

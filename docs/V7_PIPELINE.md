@@ -242,6 +242,21 @@ Real-move accuracy is flat (43-46%) whether 0%, 25%, 50% or 75% of v7's change i
 the change carries no tracking information, and showing more of it only adds error on stable
 patients. The alert (raw slot median) does not depend on the display setting.
 
+### Patient prior (2026-12-10, OFF by default - a decision, not pleth)
+
+`V7_PATIENT_PRIOR=k` moves the displayed level k of the way from the reference in use toward the
+mean of this patient's cuffs (>= 2 cuffs), capped at `V7_PRIOR_CAP` (10) mmHg, never pulling a
+reading >= 140 down or <= 90 up. It is a statistical prior - BP away from a patient's usual level
+tends to come back - and would give the same output with the probe off. It is shown in the payload
+(`bp.prior_sbp/dbp`, already included in `estimated_*`) and never feeds the alert.
+
+On 608 NISO101 cuff intervals (75 patients; CIMS sheet, dashboard exports, Mongo), next cuff SBP+-15
+and DBP+-10: hold 64.0%, guarded prior 0.5 67.9% (+3.9, 95% CI +1.8..+6.1), real moves 8.8% -> 24.2%.
+Population mean and time of day did not help. Cost: on the 22 intervals where BP moved further away
+from the patient's mean, MAE 28.7 -> 31.1 (both 0% within 15). Replay of the CIMS captures vs prod:
+prior 0.5 all-slots both +5.1 [+0.4, +11.1]; prior 0.5 + `V7_SMOOTH_SHRINK=0.25` +11.1 [+1.5, +21.9]
+(stable +15.1, real moves -1.6 [-6.1, +1.0], MAP+-10 +5.6), still under HOLD (64.7% vs 68.7%).
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

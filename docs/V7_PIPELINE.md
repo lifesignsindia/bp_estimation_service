@@ -257,6 +257,16 @@ from the patient's mean, MAE 28.7 -> 31.1 (both 0% within 15). Replay of the CIM
 prior 0.5 all-slots both +5.1 [+0.4, +11.1]; prior 0.5 + `V7_SMOOTH_SHRINK=0.25` +11.1 [+1.5, +21.9]
 (stable +15.1, real moves -1.6 [-6.1, +1.0], MAP+-10 +5.6), still under HOLD (64.7% vs 68.7%).
 
+### PaPaGei PPG foundation model (2026-12-10, FAILED - not used)
+
+PaPaGei-S (Nokia Bell Labs, open weights, ~57,000 h of PPG) embeddings of NISO101 epochs, change
+between the post-cuff baseline and the 30 min before the next cuff, PCA(8) + ridge, leave one patient
+out, pre-registered (`v8/papagei/` in the main checkout, untracked). 61 intervals / 25 patients / 22
+real moves: SBP change corr +0.03 (permutation p 0.27), direction 59% on real moves, MAE 13.5 vs HOLD
+11.7, sign flips between CIMS (+0.08) and Siddaganga (-0.39). Without a cuff, absolute SBP is worse
+than predicting the mean (18.6 vs 15.7). The embedding does read NISO101 pulses (heart rate across
+48 patients: corr 0.84), so the setup is sound - it simply does not carry BP change on this device.
+
 ### NISO204 not processed (2026-11-10)
 
 NISO204 packets are dropped right after device detection: no BP estimation, no SpO2 / PR

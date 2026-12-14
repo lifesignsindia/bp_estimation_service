@@ -550,14 +550,21 @@ def _process_vitals(json_data):
         _n0 = lambda v: int(v) if isinstance(v, (int, float)) or (isinstance(v, str) and v.strip().lstrip("-").isdigit()) else 0
         sys_val    = _n0(bp_block.get("BPSYS",  bp_block.get("bpSystolic",  bp_block.get("BPSystolic",  0))))
         dia_val    = _n0(bp_block.get("BPDIA",  bp_block.get("bpDiastolic", bp_block.get("BPDiastolic", 0))))
-        cuff_error = _n0(bp_block.get("BP_ERROR", 0))
+        # the device error flag: BP_ERROR (simulator / older payloads) or bpError with its text in
+        # bpErrorMsg (live NISO206, e.g. bpError=1 "BP_CUFF_LOOSE", values null)
+        cuff_error = next((_n0(bp_block.get(k)) for k in ("BP_ERROR", "bpError", "BPError")
+                           if _n0(bp_block.get(k)) != 0), 0)
+        cuff_error_msg = next((str(bp_block.get(k)).strip() for k in ("BP_ERROR_MSG", "bpErrorMsg", "BPErrorMsg")
+                               if bp_block.get(k) not in (None, "")), "")
 
         if cuff_error != 0:
             return {
                 "status": "error",
                 "error_code": "CUFF_HW_ERROR",
                 "admissionId": adm_id,
-                "message": f"Cuff hardware error (BP_ERROR={cuff_error}). Reading {sys_val}/{dia_val} rejected."
+                "message": (f"Cuff hardware error (error={cuff_error}"
+                            f"{', ' + cuff_error_msg if cuff_error_msg else ''}). "
+                            f"Reading {sys_val}/{dia_val} rejected; reference unchanged.")
             }
 
         if sys_val >= 400 or dia_val >= 200:

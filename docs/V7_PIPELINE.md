@@ -198,6 +198,11 @@ case-sensitive match) and stores capital-E `Estimated_*` without showing it.
   `UNKNOWN_DEVICE`, `DEVICE_LOCKED`, `POOR_SIGNAL`, `FLAT_SIGNAL`, `SIGNAL_TOO_SHORT`,
   `NO_REFERENCE_CUFF`, `EPOCH_REJECTED`, `INFERENCE_FAILED`, `ESTIMATE_OUT_OF_RANGE`.
   `message` stays as human-readable detail.
+- **Cuff device errors (2026-12-14).** A cuff packet whose device flags an error - `BP_ERROR`, or
+  the live NISO206 `bp.bpError` != 0 with its text in `bp.bpErrorMsg` (e.g. `BP_CUFF_LOOSE`,
+  `BP_COMPUTE_ERROR`, values null) - returns `status: error`, `error_code: CUFF_HW_ERROR`, the
+  device text in `message`, and leaves the reference unchanged. A device sentinel (>= 400 / >= 200)
+  returns `CUFF_SENTINEL`. Before this, live `bpError` packets were reported as `CUFF_EMPTY`.
 
 - **Null on error.** On `poor_signal` (incl. flat signal), any `error`, or a device SpO2 / PR error
   in the spo2 block (`spo2Error`/`SPO2_ERROR` non-zero, or `spo2ErrorMsg` / `prErrorMsg` not a

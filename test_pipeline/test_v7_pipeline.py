@@ -275,6 +275,22 @@ def run():
                             "bp": {"BPSYS": 118, "BPDIA": 76, "BP_ERROR": 3}})
     check(rh["status"] == "error" and rh["error_code"] == "CUFF_HW_ERROR" and rh.get("facilityId") == FAC,
           "cuff hardware error -> error_code CUFF_HW_ERROR, facilityId kept")
+    # live NISO206 spelling: bpError / bpErrorMsg, values null
+    ref_before = VS._ref_read("ADM_TEST_CUFF_FIELDS")
+    rl = VS.process_vitals({**cuff(0, 0, t + 5.5), "admissionId": "ADM_TEST_CUFF_FIELDS",
+                            "bp": {"bpError": 1, "bpErrorMsg": "BP_CUFF_LOOSE", "cycleDuration": 60}})
+    check(rl["status"] == "error" and rl["error_code"] == "CUFF_HW_ERROR" and "BP_CUFF_LOOSE" in rl["message"]
+          and rl["display"] is False and VS._ref_read("ADM_TEST_CUFF_FIELDS") == ref_before,
+          "live NISO206 bpError=1 (BP_CUFF_LOOSE, values null) -> CUFF_HW_ERROR with the device text, reference unchanged")
+    rv = VS.process_vitals({**cuff(0, 0, t + 5.7), "admissionId": "ADM_TEST_CUFF_LIVE",
+                            "bp": {"bpSystolic": 121, "bpDiastolic": 79, "bpError": 0, "bpErrorMsg": "No error",
+                                   "map": 93, "cycleDuration": 60}})
+    check(rv["status"] == "ignored" and rv["error_code"] is None and VS._ref_read("ADM_TEST_CUFF_LIVE").get("sbp") == 121,
+          "live NISO206 bpError=0 'No error' 121/79 -> taken as the reference")
+    rs = VS.process_vitals({**cuff(0, 0, t + 5.8), "admissionId": "ADM_TEST_CUFF_LIVE",
+                            "bp": {"bpSystolic": 511, "bpDiastolic": 255, "bpError": 0}})
+    check(rs["status"] == "error" and rs["error_code"] == "CUFF_SENTINEL",
+          "device sentinel 511/255 with bpError=0 -> CUFF_SENTINEL")
     _orig_lo = VS._EST_SBP_RANGE
     VS._EST_SBP_RANGE = (500.0, 600.0)                      # force every estimate out of range
     try:

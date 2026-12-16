@@ -550,34 +550,23 @@ def _process_vitals(json_data):
         _n0 = lambda v: int(v) if isinstance(v, (int, float)) or (isinstance(v, str) and v.strip().lstrip("-").isdigit()) else 0
         sys_val    = _n0(bp_block.get("BPSYS",  bp_block.get("bpSystolic",  bp_block.get("BPSystolic",  0))))
         dia_val    = _n0(bp_block.get("BPDIA",  bp_block.get("bpDiastolic", bp_block.get("BPDiastolic", 0))))
-        cuff_error = _n0(bp_block.get("BP_ERROR", 0))
+        # live NISO206 sends the device error as bp.bpError (bpErrorMsg says what, e.g. BP_CUFF_LOOSE)
+        cuff_error = next((_n0(bp_block.get(k)) for k in ("BP_ERROR", "bpError", "BPError")
+                           if _n0(bp_block.get(k)) != 0), 0)
 
-        if cuff_error != 0:
-            return {
-                "status": "error",
-                "error_code": "CUFF_HW_ERROR",
-                "admissionId": adm_id,
-                "message": f"Cuff hardware error (BP_ERROR={cuff_error}). Reading {sys_val}/{dia_val} rejected."
-            }
-
-        if sys_val >= 400 or dia_val >= 200:
-            return {
-                "status": "error",
-                "error_code": "CUFF_SENTINEL",
-                "admissionId": adm_id,
-                "message": f"Device error sentinel received ({sys_val}/{dia_val}). Cuff reading ignored."
-            }
-
-        # 0/0 (or any missing half) is "no reading", not a cuff. Some monitors (e.g. LEPU)
-        # interleave it with the real value; taking it would wipe the reference and make
-        # every following real value look like a NEW cuff, so v7 would never finish its anchor.
-        if sys_val <= 0 or dia_val <= 0:
-            return {
-                "status": "ignored",
-                "error_code": "CUFF_EMPTY",
-                "admissionId": adm_id,
-                "message": f"Empty cuff reading ({sys_val}/{dia_val}) ignored; reference unchanged."
-            }
+        # A cuff packet is used ONLY when it carries a BP reading (2026-12-16): no reading (the
+        # streaming packets' all-null bp block, 0/0 or a missing half), a device error (BP_ERROR /
+        # bpError non-zero) or the 511/255 error sentinel -> nothing is processed and NO payload is
+        # sent, exactly like NISO204. The reference is unchanged. (These used to go out as
+        # CUFF_EMPTY / CUFF_HW_ERROR / CUFF_SENTINEL packets: ~11,900 NISO206 packets in 3 days.)
+        # 0/0 must never become a reference: some monitors (e.g. LEPU) interleave it with the real
+        # value, and taking it would make every following real value look like a NEW cuff.
+        if cuff_error != 0 or sys_val <= 0 or dia_val <= 0 or sys_val >= 400 or dia_val >= 200:
+            _why = (f"device error {cuff_error} {bp_block.get('bpErrorMsg') or bp_block.get('BP_ERROR_MSG') or ''}".strip()
+                    if cuff_error != 0 else "error sentinel" if (sys_val >= 400 or dia_val >= 200) else "no reading")
+            print(f"[SKIP] adm={adm_id} | cuff packet without a BP reading ({sys_val}/{dia_val}, {_why}) - no output")
+            sys.stdout.flush()
+            return None
 
         # --- CASE 2: REFERENCE HANDLING ---
         now = time.time()

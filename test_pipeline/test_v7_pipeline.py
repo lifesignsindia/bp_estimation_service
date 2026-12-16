@@ -272,10 +272,28 @@ def run():
     check(rc.get("facilityId") == FAC and rc.get("patientId") == "P9" and rc["bp"] == {"BPSYS": 118, "BPDIA": 76, "BP_ERROR": 0}
           and rc["display"] is False and rc["error_code"] is None,
           "cuff packets keep facilityId and the input bp block unchanged")
+    # A cuff packet is used ONLY when it carries a BP reading (2026-12-16): no reading, a device error
+    # or the error sentinel -> nothing processed, NO payload (None), reference unchanged.
     rh = VS.process_vitals({**cuff(118, 76, t + 5), "admissionId": "ADM_TEST_CUFF_FIELDS",
                             "bp": {"BPSYS": 118, "BPDIA": 76, "BP_ERROR": 3}})
-    check(rh["status"] == "error" and rh["error_code"] == "CUFF_HW_ERROR" and rh.get("facilityId") == FAC,
-          "cuff hardware error -> error_code CUFF_HW_ERROR, facilityId kept")
+    check(rh is None and VS._ref_read("ADM_TEST_CUFF_FIELDS")["sbp"] == 118,
+          "cuff hardware error (BP_ERROR) -> no payload, reference unchanged")
+    live206 = {"admissionId": "ADM_TEST_CUFF_FIELDS", "facilityId": FAC, "epochTime": t + 6,
+               "device": {"deviceName": "NISO206"}}
+    no_bp = [
+        {**live206, "bp": {"bpSystolic": None, "bpDiastolic": None, "bpError": None, "bpErrorMsg": None}},  # streaming packet
+        {**live206, "bp": {"bpSystolic": 131, "bpDiastolic": 84, "bpError": 1, "bpErrorMsg": "BP_CUFF_LOOSE"}},  # live device error
+        {**live206, "bp": {"bpSystolic": 511, "bpDiastolic": 255, "bpError": 0, "bpErrorMsg": "No error"}},  # error sentinel
+        {**live206, "bp": {"bpSystolic": 0, "bpDiastolic": 0, "bpError": 0}},                                # 0/0
+        {**live206, "bp": {"bpSystolic": 120, "bpDiastolic": None, "bpError": 0}},                           # half a reading
+    ]
+    check(all(VS.process_vitals(dict(x)) is None for x in no_bp) and VS._ref_read("ADM_TEST_CUFF_FIELDS")["sbp"] == 118,
+          "NISO206 without a BP reading (null / device error / 511-255 / 0-0 / half) -> no payload, reference unchanged")
+    r206 = VS.process_vitals({**live206, "epochTime": t + 7,
+                              "bp": {"bpSystolic": 131, "bpDiastolic": 84, "bpError": 0, "bpErrorMsg": "No error"}})
+    check(r206 is not None and r206["status"] == "ignored" and r206["error_code"] is None
+          and VS._ref_read("ADM_TEST_CUFF_FIELDS")["sbp"] == 131,
+          "NISO206 with a BP reading (bpError 0) -> payload sent, becomes the reference")
     _orig_lo = VS._EST_SBP_RANGE
     VS._EST_SBP_RANGE = (500.0, 600.0)                      # force every estimate out of range
     try:
@@ -296,8 +314,6 @@ def run():
           and r_flat["spo2"]["PR_ALL"] == [72] * 10,
           "flat signal: SPO2, PR and estimated_sbp/dbp/map sent as null (PR_ALL untouched)")
     check(nulled(r_noise), "poor signal: SpO2, PR and estimated BP sent as null")
-    check(nulled(rh) and rh["bp"]["BPSYS"] == 118 and rh["bp"]["BPDIA"] == 76 and rh["bp"]["BP_ERROR"] == 3
-          and "spo2" not in rh, "cuff error: estimated BP null, cuff reading untouched, no spo2 block invented")
     mongo_ok = {"spo2": 98, "pulseRate": 71, "pi": 3.2, "spo2Error": 0, "spo2ErrorMsg": "SPO2_VALID", "prAllData": [71] * 5}
     pk = epoch(eps[1], t + 9); pk["admissionId"] = "ADM_TEST_DEVERR"; pk["spo2"] = dict(mongo_ok)
     r_ok = VS.process_vitals(pk)
@@ -385,10 +401,10 @@ def run():
         t += 60
         VS.process_vitals(epoch(eps[1], t))
         st = VS.v7_engine.load_state(ADM)
-        check(r_dup["status"] == "ignored" and "Duplicate" in r_dup["message"] and r_zero["status"] == "ignored"
+        check(r_dup["status"] == "ignored" and "Duplicate" in r_dup["message"] and r_zero is None
               and VS._ref_read(ADM)["sbp"] == 110 and st["anchor_key"] == anchor_key_before
               and st["anchor_f"] is not None and st["alert"],
-              "same-value re-send and 0/0 keep the reference, the anchor and the alert")
+              "same-value re-send and 0/0 (no payload) keep the reference, the anchor and the alert")
         # ---- 5b. a cuff WITHIN +-15/+-10 of the anchor: anchor kept, alert retired ----------
         # 118/76 vs anchor 110/70 = +8/+6: a real new value (passes the 5 mmHg duplicate filter)
         # but inside the re-anchor range -> no rebuild, no CALIBRATING, values keep flowing

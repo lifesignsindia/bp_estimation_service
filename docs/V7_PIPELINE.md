@@ -427,10 +427,16 @@ case-sensitive match) and stores capital-E `Estimated_*` without showing it.
 - **Range check.** A display estimate outside SBP 40-300 / DBP 20-200, or with SBP <= DBP, becomes
   `status: error`, `error_code: ESTIMATE_OUT_OF_RANGE` (env `EBP_EST_SBP_MIN/MAX`, `EBP_EST_DBP_MIN/MAX`).
 - **`error_code`** on every packet: `null` for success, alert, accumulating and an accepted cuff;
-  otherwise one of `CUFF_HW_ERROR`, `CUFF_SENTINEL`, `CUFF_EMPTY`, `CUFF_DUPLICATE`,
+  otherwise one of `CUFF_DUPLICATE`,
   `UNKNOWN_DEVICE`, `DEVICE_LOCKED`, `POOR_SIGNAL`, `FLAT_SIGNAL`, `SIGNAL_TOO_SHORT`,
   `NO_REFERENCE_CUFF`, `EPOCH_REJECTED`, `INFERENCE_FAILED`, `ESTIMATE_OUT_OF_RANGE`.
   `message` stays as human-readable detail.
+
+- **Cuff packets only with a BP reading (2026-12-16).** A NISO206 / cuff packet with no reading (all-null
+  bp block, 0/0 or a missing half), a device error (`BP_ERROR` / `bpError` non-zero, e.g. `BP_CUFF_LOOSE`)
+  or the 511/255 error sentinel is not processed and sends NO payload (like NISO204); the reference is
+  unchanged. These used to go out as `CUFF_EMPTY` / `CUFF_HW_ERROR` / `CUFF_SENTINEL`. A packet with a
+  reading still sends its payload (new reference, or `CUFF_DUPLICATE`).
 
 - **Null on error.** On `poor_signal` (incl. flat signal), any `error`, or a device SpO2 / PR error
   in the spo2 block (`spo2Error`/`SPO2_ERROR` non-zero, or `spo2ErrorMsg` / `prErrorMsg` not a

@@ -51,15 +51,30 @@ jobs:
         id: date
         run: echo "date=$(date +'%Y%m%d-${{ env.sha_short }}')" >> $GITHUB_ENV
 
+      - name: Set up Docker with containerd image store for DEV and QA
+        if: github.ref == 'refs/heads/eks-dev' || github.ref == 'refs/heads/eks-qa'
+        uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: |
+            {
+              "features": {
+                "containerd-snapshotter": true
+              }
+            }
+
+      - name: Set up QEMU for DEV and QA
+        if: github.ref == 'refs/heads/eks-dev' || github.ref == 'refs/heads/eks-qa'
+        uses: docker/setup-qemu-action@v3
+
       - name: Build Project for EKS DEV
         if: github.ref == 'refs/heads/eks-dev'
         run: |
-          docker build -t dev-bp-detection-service .
+          docker build --platform linux/amd64,linux/arm64 -t dev-bp-detection-service .
           
       - name: Build Project for EKS QA
         if: github.ref == 'refs/heads/eks-qa'
         run: |
-          docker build -t qa-bp-detection-service .
+          docker build --platform linux/amd64,linux/arm64 -t qa-bp-detection-service .
 
       - name: Build Project for EKS PROD
         if: github.ref == 'refs/heads/eks-prod'

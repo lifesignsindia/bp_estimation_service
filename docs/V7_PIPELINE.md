@@ -214,6 +214,25 @@ case-sensitive match) and stores capital-E `Estimated_*` without showing it.
   error_code it gets `SPO2_INVALID`, `PR_INVALID` or `SPO2_PR_INVALID` (this includes a 15-min
   success/alert packet, whose estimate is then null).
 
+- **BP-only rejections keep SpO2 / PR (since 2026-12-30).** `EPOCH_REJECTED` (v7 beat count /
+  shape / features) and `FLAT_SIGNAL` with `sqi.flat_reason: FEW_PEAKS` (fewer than 5 peaks, which
+  a small movement causes) judge the pleth for BP only. They null the estimated BP as above but
+  keep the device's SpO2 / PR when the device positively marks SpO2 valid (`spo2Error` 0 or
+  `SPO2_VALID`) and PI > 0.5 (`EBP_SPO2_KEEP_MIN_PI`). `FLAT_SIGNAL` with `NO_WAVEFORM`,
+  `POOR_SIGNAL`, every `error` and every device error still null everything. Before, these nulled
+  29% of device-valid NISO101 SpO2 (25 days of prod, 51 patients), so a patient who moved a little
+  got no SpO2.
+
+- **NISO101 SpO2 check (since 2026-12-30).** Every NISO101 packet that still carries a SpO2 value:
+  outside 50-100 (127 = no reading) -> SpO2 `null`, `spo2_check: SPO2_OUT_OF_RANGE`; below 90 AND
+  (a 127 sample in `spo2Data`, i.e. the device still searching, OR more than 6 below the median of
+  the last 3 shown readings) -> held: SpO2 `null`, `spo2_check: SPO2_UNCONFIRMED_LOW`, shown as soon
+  as the next reading confirms it (also suspect-low, within 4, within 5 min). Normal readings are
+  never held; PR and BP are never touched. The `error_code` is set to the reason only when it was
+  null and the packet is not displayed. State: Redis `spo2chk:{adm}`. `EBP_SPO2_CHECK=off` turns it
+  off. Replay of 25 days of prod (both changes): device-valid SpO2 shown 71% -> 94.5%, sudden/false
+  lows shown 265 -> 43, readings off from their neighbours by > 4: 4.4% -> 3.2%.
+
 All of it is applied in one place, `process_vitals`.
 
 ## State

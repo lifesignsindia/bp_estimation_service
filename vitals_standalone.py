@@ -412,6 +412,18 @@ _PR_ERR_KEYS, _PR_MSG_KEYS = ("prError", "PR_ERROR"), ("prErrorMsg", "PR_ERROR_M
 _OK_MSGS = {"", "NONE", "NO ERROR", "NO_ERROR", "OK"}
 # Statuses whose packet must not carry a SpO2, PR or estimated BP value.
 _NULL_STATUSES = {"poor_signal", "error"}
+# Error codes that judge the pleth for BP only: v7 beat count / beat shape / features
+# (EPOCH_REJECTED), or our flat check (FLAT_SIGNAL), whose "< 5 peaks" part also fires when a small
+# movement hides the heartbeat peaks (sqi.flat_reason FEW_PEAKS; NO_WAVEFORM still nulls). The
+# device computes SpO2 and PR on its own, so these null the estimated BP but keep a SpO2 / PR the
+# device marks valid, unless the perfusion index is very low.
+# Before 2026-12-30 they nulled SpO2 too: 29% of device-valid NISO101 SpO2 (median 97, 9 in 10 in
+# line with the patient's neighbouring readings) was sent as null over 25 days of prod, so a patient
+# who moved a little got no SpO2 at all. A real finger-off still nulls: the device then sends an
+# error or no SpO2 value. POOR_SIGNAL (preprocessing) and every error still null everything.
+_BP_ONLY_ERRORS = {"EPOCH_REJECTED", "FLAT_SIGNAL"}
+_SPO2_KEEP_MIN_PI = float(os.getenv("EBP_SPO2_KEEP_MIN_PI", "0.5"))   # PI <= this: SpO2 nulled anyway
+_PI_KEYS = ("pi", "PI")
 
 
 def _device_flagged(block, err_keys, msg_keys):
@@ -430,16 +442,52 @@ def _device_flagged(block, err_keys, msg_keys):
     return False
 
 
+def _device_says_valid(block, err_keys, msg_keys):
+    """True when the device positively marks the reading valid: an error number of 0 or a
+    *_VALID / no-error message. A block with neither field proves nothing."""
+    for k in err_keys:
+        v = block.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+            return True
+    for k in msg_keys:
+        v = block.get(k)
+        if isinstance(v, str) and (v.strip().upper() in _OK_MSGS or v.strip().upper().endswith("_VALID")):
+            return True
+    return False
+
+
+def _low_pi(block):
+    """True when the spo2 block carries a perfusion index at or below _SPO2_KEEP_MIN_PI."""
+    for k in _PI_KEYS:
+        v = block.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return v <= _SPO2_KEEP_MIN_PI
+    return False
+
+
 def _null_on_error(out):
     """On poor signal, flat signal, any error, or a device SpO2 / PR error, send SpO2, PR and the
     estimated BP as null instead of leaving them out or sending a value. Cuff readings are never
-    touched. A packet nulled this way is never displayed."""
+    touched. A packet nulled this way is never displayed.
+    Exception: an epoch rejected for BP only (EPOCH_REJECTED, FLAT_SIGNAL) nulls the estimated BP
+    but keeps a SpO2 / PR the device positively marks valid (spo2Error 0 / SPO2_VALID), unless the
+    perfusion index is <= _SPO2_KEEP_MIN_PI or the device sent no SpO2 value."""
     sp = out.get("spo2") if isinstance(out.get("spo2"), dict) else None
     bad_spo2 = sp is not None and _device_flagged(sp, _SPO2_ERR_KEYS, _SPO2_MSG_KEYS)
     bad_pr = sp is not None and _device_flagged(sp, _PR_ERR_KEYS, _PR_MSG_KEYS)
     if not (bad_spo2 or bad_pr or out.get("status") in _NULL_STATUSES):
         return out
-    if sp is not None:
+    sqi = out.get("sqi") if isinstance(out.get("sqi"), dict) else {}
+    keep_spo2 = (out.get("status") == "poor_signal" and out.get("error_code") in _BP_ONLY_ERRORS
+                 and not (out.get("error_code") == "FLAT_SIGNAL" and sqi.get("flat_reason") != "FEW_PEAKS")
+                 and sp is not None and not bad_spo2 and not bad_pr and not _low_pi(sp)
+                 and _device_says_valid(sp, _SPO2_ERR_KEYS, _SPO2_MSG_KEYS)
+                 and any(isinstance(sp.get(k), (int, float)) and not isinstance(sp.get(k), bool)
+                         and 0 < sp.get(k) <= 100 for k in ("spo2", "SPO2")))
+    if keep_spo2:
+        out["message"] = (f"{out.get('message', '')} SpO2 / PR kept: the device marks them valid "
+                          f"and this rejection is for BP only.").strip()
+    elif sp is not None:
         sp = dict(sp)
         upper = any(k in sp for k in ("SPO2", "PR", "PR_ALL", "SPO2_ERROR"))
         for k in ("spo2", "SPO2", "pulseRate", "PR"):
@@ -464,6 +512,78 @@ def _null_on_error(out):
     return out
 
 
+# ── NISO101 SpO2 check (2026-12-30) ──────────────────────────────────────────────────────────
+# A SpO2-only check, separate from the BP signal gates above, run on every NISO101 packet that
+# still carries a SpO2 value. Normal readings are never held; only impossible values and suspect
+# lows are:
+#   * outside 50-100 (127 = "no reading")                       -> null, SPO2_OUT_OF_RANGE
+#   * below 90 AND (device still searching: a 127 sample in spo2Data, OR more than 6 below the
+#     median of the last 3 shown readings)                       -> held, SPO2_UNCONFIRMED_LOW
+#     A held low is shown as soon as the next reading confirms it (also suspect-low, within 4,
+#     within 5 min), so a real desaturation shows one reading later; a one-off false low never.
+# Only SpO2 is touched (never PR or BP). EBP_SPO2_CHECK=off switches it off.
+SPO2_CHECK = os.getenv("EBP_SPO2_CHECK", "on").strip().lower() not in ("off", "0", "false", "no")
+SPO2_RANGE = (50, 100)
+SPO2_NO_VALUE = 127
+SPO2_LOW = 90
+SPO2_DROP = 6
+SPO2_CONFIRM_TOL = 4
+SPO2_CONFIRM_SEC = 300
+_SPO2_HIST_N = 3
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _spo2_check(out, adm_id):
+    sp = out.get("spo2") if isinstance(out.get("spo2"), dict) else None
+    key = next((k for k in ("spo2", "SPO2") if sp is not None and _num(sp.get(k))), None)
+    if key is None:
+        return out
+    v = float(sp[key])
+    samples = sp.get("spo2Data") or sp.get("SPO2_ALL") or []
+    t = out.get("epochTime")
+    t = (t / 1000.0 if t > 1e11 else float(t)) if _num(t) else time.time()
+    try:
+        hist = json.loads(_redis.get(f"spo2chk:{adm_id}") or "{}")
+    except Exception:
+        hist = {}
+    shown, pending = list(hist.get("shown") or []), hist.get("pending")
+    reason = None
+    if not SPO2_RANGE[0] <= v <= SPO2_RANGE[1]:
+        reason = "SPO2_OUT_OF_RANGE"
+    elif v < SPO2_LOW:
+        searching = isinstance(samples, list) and SPO2_NO_VALUE in samples
+        base = float(np.median(shown)) if len(shown) >= _SPO2_HIST_N else None
+        if searching or (base is not None and base - v > SPO2_DROP):
+            if (pending and abs(pending["v"] - v) <= SPO2_CONFIRM_TOL
+                    and 0 <= t - pending["t"] <= SPO2_CONFIRM_SEC):
+                pending = None                          # confirmed by the next reading: show it
+            else:
+                pending, reason = {"v": v, "t": t}, "SPO2_UNCONFIRMED_LOW"
+    if reason is None:
+        shown = (shown + [v])[-_SPO2_HIST_N:]
+        if v >= SPO2_LOW:
+            pending = None
+    try:
+        _redis.setex(f"spo2chk:{adm_id}", cfg.REDIS_REF_TTL, json.dumps({"shown": shown, "pending": pending}))
+    except Exception as e:
+        print(f"[SPO2] adm={adm_id} | state not saved: {e}")
+    if reason:
+        sp = dict(sp)
+        sp[key] = None
+        out["spo2"] = sp
+        out["spo2_check"] = reason
+        if out.get("error_code") is None and not out.get("display"):
+            out["error_code"] = reason
+        note = ("SpO2 %g outside %d-%d; sent as null." % (v, *SPO2_RANGE) if reason == "SPO2_OUT_OF_RANGE"
+                else "Sudden / unsettled low SpO2 %g held until the next reading confirms it." % v)
+        out["message"] = f"{out.get('message', '')} {note}".strip()
+        print(f"[SPO2] adm={adm_id} | {reason} | spo2={v:g} | last shown={shown}")
+    return out
+
+
 def _estimate_valid(sbp, dbp):
     if not isinstance(sbp, (int, float)) or not isinstance(dbp, (int, float)):
         return False
@@ -480,7 +600,9 @@ def process_vitals(json_data):
     something went wrong or the packet was ignored). Estimates are integers with a MAP, and only
     sent when inside the physiological range: lowercase estimated_* on success/alert, capital-E
     Estimated_* on every other status that has a value (accumulating). On poor/flat signal, any
-    error, or a device SpO2 / PR error, SpO2, PR and the estimated BP are sent as null."""
+    error, or a device SpO2 / PR error, SpO2, PR and the estimated BP are sent as null - except
+    that an epoch rejected for BP only keeps a device-valid SpO2 / PR (see _null_on_error). NISO101
+    SpO2 then goes through its own check (see _spo2_check)."""
     result = _process_vitals(json_data)
     if not isinstance(result, dict):
         return result                     # None = facility-gated, nothing to emit
@@ -507,7 +629,10 @@ def process_vitals(json_data):
         if isinstance(in_bp, dict):       # input bp fields win; only the estimates are ours
             bp = {**bp, **in_bp, **{k: bp[k] for k in _EST_KEYS + _HIDDEN_EST_KEYS if k in bp}}
         out["bp"] = bp
-    return _null_on_error(out)
+    out = _null_on_error(out)
+    if SPO2_CHECK and _detect_device(json_data) == DEVICE_BERRYMED:
+        out = _spo2_check(out, out.get("admissionId") or json_data.get("admissionId") or "UNKNOWN_PATIENT")
+    return out
 
 
 def _process_vitals(json_data):
@@ -733,11 +858,15 @@ def _process_vitals(json_data):
         _tail_std = float(_tail.std())
         _tail_amp = float(_tail.max() - _tail.min())
         _peaks, _ = signal.find_peaks(_arr, distance=36, height=float(_arr.mean()))
-        _is_flat = (_tail_std < 0.01 or _tail_amp < 0.05) or len(_peaks) < 5
+        _no_wave = _tail_std < 0.01 or _tail_amp < 0.05      # no waveform at all
+        _is_flat = _no_wave or len(_peaks) < 5                # or too few beats (also motion)
         print(f"[SQI]  adm={adm_id} | device={device_type} | samples={len(_arr)} | std={_tail_std:.4f} | amp={_tail_amp:.4f} | peaks={len(_peaks)} | flat={_is_flat}")
         sys.stdout.flush()
         if _is_flat:
-            _flat_sqi = {"score": 0.0, "valid": False, "flag": "FLAT_SIGNAL"}
+            # flat_reason tells _null_on_error whether a device-valid SpO2 can still be trusted:
+            # NO_WAVEFORM = nothing on the sensor (SpO2 nulled), FEW_PEAKS = beats hidden (kept).
+            _flat_sqi = {"score": 0.0, "valid": False, "flag": "FLAT_SIGNAL",
+                         "flat_reason": "NO_WAVEFORM" if _no_wave else "FEW_PEAKS"}
             return {**_meta,
                 "status": "poor_signal",
                 "error_code": "FLAT_SIGNAL",

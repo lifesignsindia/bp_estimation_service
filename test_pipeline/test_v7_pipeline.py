@@ -32,6 +32,11 @@ Checks
   10. smoothing: a steady v7 change is shown as half of it (anchor + 0.5 x EMA change), the
       alert still reads the raw median; V7_SMOOTH=off publishes the raw slot median
   9b. NISO204 packets are not processed at all (no output, no device lock)
+  10b. a BP-only rejection (EPOCH_REJECTED, FLAT_SIGNAL from too few peaks) nulls the estimated BP
+       but keeps a device-valid SpO2 / PR; no waveform, poor signal, PI <= 0.5, no validity flag
+       and device errors still null them
+  10c. NISO101 SpO2 check: outside 50-100 -> null; a sudden or still-searching low is held until
+       the next reading confirms it; normal readings and PR untouched; EBP_SPO2_CHECK=off
   11. change check: closed slots carry change_check (shadow, quiet at baseline); signals past
       the threshold in 2 slots raise it (direction up, 'take a manual cuff') without touching the
       alert; live mode publishes it as alert BP_MAY_HAVE_CHANGED; any new cuff retires it
@@ -338,6 +343,80 @@ def run():
                                   "spo2": {**mongo_ok, "prErrorMsg": "PR_INVALID_DATA"}})
     check(nulled(shown_ok) and shown_ok["error_code"] == "PR_INVALID" and shown_ok["status"] == "success",
           "a 15-min success packet with a device PR error: estimated BP null, display false, error_code PR_INVALID")
+
+    # ---- 10b. a BP-only rejection keeps a device-valid SpO2 / PR -------------------------------
+    def rejected(code, sp, sqi=None):
+        return VS._null_on_error({"status": "poor_signal", "display": False, "error_code": code, "message": "m",
+                                  "sqi": sqi or {}, "bp": {"Estimated_sbp": 120, "Estimated_dbp": 80},
+                                  "spo2": dict(sp)})
+
+    def bp_null(x):
+        bp = x.get("bp") or {}
+        return all(bp.get(k) is None for k in ("estimated_sbp", "estimated_dbp", "estimated_map",
+                                                 "Estimated_sbp", "Estimated_dbp")) and x["display"] is False
+    kept = rejected("EPOCH_REJECTED", mongo_ok)
+    check(bp_null(kept) and kept["spo2"]["spo2"] == 98 and kept["spo2"]["pulseRate"] == 71
+          and kept["error_code"] == "EPOCH_REJECTED",
+          "EPOCH_REJECTED with SPO2_VALID: estimated BP null, SpO2 98 / PR 71 kept")
+    live_ok = {"SPO2": 97, "PR": 80, "PR_ALL": [80] * 5, "SPO2_ERROR": 0}
+    kl = rejected("EPOCH_REJECTED", live_ok)
+    check(kl["spo2"]["SPO2"] == 97 and kl["spo2"]["PR"] == 80, "same for the live-socket spelling (SPO2_ERROR 0)")
+    few = rejected("FLAT_SIGNAL", mongo_ok, {"flag": "FLAT_SIGNAL", "flat_reason": "FEW_PEAKS"})
+    check(bp_null(few) and few["spo2"]["spo2"] == 98,
+          "FLAT_SIGNAL from too few peaks (small movement): SpO2 kept, BP null")
+    for label, x in (("FLAT_SIGNAL no waveform", rejected("FLAT_SIGNAL", mongo_ok, {"flat_reason": "NO_WAVEFORM"})),
+                     ("FLAT_SIGNAL without a reason", rejected("FLAT_SIGNAL", mongo_ok)),
+                     ("POOR_SIGNAL", rejected("POOR_SIGNAL", mongo_ok)),
+                     ("EPOCH_REJECTED with PI 0.3", rejected("EPOCH_REJECTED", {**mongo_ok, "pi": 0.3})),
+                     ("EPOCH_REJECTED with no device validity flag", rejected("EPOCH_REJECTED", {"spo2": 98, "pulseRate": 71})),
+                     ("EPOCH_REJECTED with SPO2_UNKNOWN_ERROR",
+                      rejected("EPOCH_REJECTED", {**mongo_ok, "spo2ErrorMsg": "SPO2_UNKNOWN_ERROR"})),
+                     ("error status", VS._null_on_error({"status": "error", "error_code": "SIGNAL_TOO_SHORT",
+                                                         "display": False, "spo2": dict(mongo_ok)}))):
+        check(x["spo2"]["spo2"] is None and x["spo2"]["pulseRate"] is None, f"{label}: SpO2 and PR still null")
+
+    # ---- 10c. NISO101 SpO2 check: impossible values and unconfirmed sudden lows -------------
+    def sp_pkt(v, ts, extra=None):
+        pk = epoch(eps[1], ts); pk["admissionId"] = "ADM_TEST_SPO2CHK"
+        pk["spo2"] = {**mongo_ok, "spo2": v, "spo2Data": [v] * 10, **(extra or {})}
+        return VS.process_vitals(pk)
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    t0 = t + 1000
+    seq = [sp_pkt(v, t0 + 60 * i) for i, v in enumerate((97, 98, 97))]
+    check(all(x["spo2"]["spo2"] == v for x, v in zip(seq, (97, 98, 97))), "normal SpO2 is shown unchanged")
+    h1 = sp_pkt(84, t0 + 240)
+    check(h1["spo2"]["spo2"] is None and h1.get("spo2_check") == "SPO2_UNCONFIRMED_LOW"
+          and h1["spo2"]["pulseRate"] == 71, "a sudden low (97 -> 84) is held; PR untouched")
+    c1 = sp_pkt(85, t0 + 300)
+    check(c1["spo2"]["spo2"] == 85 and "spo2_check" not in c1, "the next reading confirms it (85): shown")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    for i, v in enumerate((96, 97, 96)):
+        sp_pkt(v, t0 + 2000 + 60 * i)
+    one = sp_pkt(70, t0 + 2180)
+    back = sp_pkt(96, t0 + 2240)
+    late = sp_pkt(72, t0 + 2300)
+    check(one["spo2"]["spo2"] is None and back["spo2"]["spo2"] == 96 and late["spo2"]["spo2"] is None,
+          "a one-off false low (96 -> 70 -> 96) is never shown, and does not confirm a later low")
+    oor = sp_pkt(127, t0 + 2400)
+    check(oor["spo2"]["spo2"] is None and oor.get("spo2_check") == "SPO2_OUT_OF_RANGE", "SpO2 127 -> null, SPO2_OUT_OF_RANGE")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    srch = sp_pkt(88, t0 + 3000, {"spo2Data": [127] * 30 + [88] * 90})
+    steady = sp_pkt(88, t0 + 3060)
+    check(srch["spo2"]["spo2"] is None and steady["spo2"]["spo2"] == 88,
+          "a low while the device is still searching (127 samples) is held, then shown once confirmed")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    first_low = sp_pkt(86, t0 + 4000)
+    check(first_low["spo2"]["spo2"] == 86, "a low with no history and no 127 samples is shown at once")
+    sh = VS._spo2_check({"status": "success", "display": True, "error_code": None, "epochTime": t0 + 5000,
+                         "spo2": {**mongo_ok, "spo2": 140}}, "ADM_TEST_SPO2CHK")
+    check(sh["spo2"]["spo2"] is None and sh["error_code"] is None and sh["display"] is True,
+          "on a shown BP packet the SpO2 check nulls only SpO2: error_code stays null, BP still displayed")
+    VS.SPO2_CHECK = False
+    try:
+        off = sp_pkt(30, t0 + 6000)
+    finally:
+        VS.SPO2_CHECK = True
+    check(off["spo2"]["spo2"] == 30, "EBP_SPO2_CHECK=off switches the SpO2 check off")
 
     # ---- 6. forced alert: +20 mmHg delta from a fresh cuff --------------------------------
     class _Plus:

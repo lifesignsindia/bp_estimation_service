@@ -32,6 +32,14 @@ Checks
   10. smoothing: a steady v7 change is shown as half of it (anchor + 0.5 x EMA change), the
       alert still reads the raw median; V7_SMOOTH=off publishes the raw slot median
   9b. NISO204 packets are not processed at all (no output, no device lock)
+  10b. a BP-only rejection (EPOCH_REJECTED, FLAT_SIGNAL from too few peaks) nulls the estimated BP
+       but keeps a device-valid SpO2 / PR; no waveform, poor signal, PI <= 0.5, no validity flag
+       and device errors still null them
+  10c. NISO101 SpO2 check: outside 50-100 -> null; a sudden or still-searching low is held until
+       the next reading confirms it; normal readings and PR untouched; EBP_SPO2_CHECK=off
+  12. NISO101 sample rate: real epochs at 120 Hz with a matching PR -> 120 Hz learned after 3 votes;
+      genuine 200 Hz stays 200; no PR -> firmware rule; a rate change rebuilds the anchor from the
+      same cuff; EBP_NISO101_RATE_AUTO=off
   11. change check: closed slots carry change_check (shadow, quiet at baseline); signals past
       the threshold in 2 slots raise it (direction up, 'take a manual cuff') without touching the
       alert; live mode publishes it as alert BP_MAY_HAVE_CHANGED; any new cuff retires it
@@ -338,6 +346,131 @@ def run():
                                   "spo2": {**mongo_ok, "prErrorMsg": "PR_INVALID_DATA"}})
     check(nulled(shown_ok) and shown_ok["error_code"] == "PR_INVALID" and shown_ok["status"] == "success",
           "a 15-min success packet with a device PR error: estimated BP null, display false, error_code PR_INVALID")
+
+    # ---- 10b. a BP-only rejection keeps a device-valid SpO2 / PR -------------------------------
+    def rejected(code, sp, sqi=None):
+        return VS._null_on_error({"status": "poor_signal", "display": False, "error_code": code, "message": "m",
+                                  "sqi": sqi or {}, "bp": {"Estimated_sbp": 120, "Estimated_dbp": 80},
+                                  "spo2": dict(sp)})
+
+    def bp_null(x):
+        bp = x.get("bp") or {}
+        return all(bp.get(k) is None for k in ("estimated_sbp", "estimated_dbp", "estimated_map",
+                                                 "Estimated_sbp", "Estimated_dbp")) and x["display"] is False
+    kept = rejected("EPOCH_REJECTED", mongo_ok)
+    check(bp_null(kept) and kept["spo2"]["spo2"] == 98 and kept["spo2"]["pulseRate"] == 71
+          and kept["error_code"] == "EPOCH_REJECTED",
+          "EPOCH_REJECTED with SPO2_VALID: estimated BP null, SpO2 98 / PR 71 kept")
+    live_ok = {"SPO2": 97, "PR": 80, "PR_ALL": [80] * 5, "SPO2_ERROR": 0}
+    kl = rejected("EPOCH_REJECTED", live_ok)
+    check(kl["spo2"]["SPO2"] == 97 and kl["spo2"]["PR"] == 80, "same for the live-socket spelling (SPO2_ERROR 0)")
+    few = rejected("FLAT_SIGNAL", mongo_ok, {"flag": "FLAT_SIGNAL", "flat_reason": "FEW_PEAKS"})
+    check(bp_null(few) and few["spo2"]["spo2"] == 98,
+          "FLAT_SIGNAL from too few peaks (small movement): SpO2 kept, BP null")
+    for label, x in (("FLAT_SIGNAL no waveform", rejected("FLAT_SIGNAL", mongo_ok, {"flat_reason": "NO_WAVEFORM"})),
+                     ("FLAT_SIGNAL without a reason", rejected("FLAT_SIGNAL", mongo_ok)),
+                     ("POOR_SIGNAL", rejected("POOR_SIGNAL", mongo_ok)),
+                     ("EPOCH_REJECTED with PI 0.3", rejected("EPOCH_REJECTED", {**mongo_ok, "pi": 0.3})),
+                     ("EPOCH_REJECTED with no device validity flag", rejected("EPOCH_REJECTED", {"spo2": 98, "pulseRate": 71})),
+                     ("EPOCH_REJECTED with SPO2_UNKNOWN_ERROR",
+                      rejected("EPOCH_REJECTED", {**mongo_ok, "spo2ErrorMsg": "SPO2_UNKNOWN_ERROR"})),
+                     ("error status", VS._null_on_error({"status": "error", "error_code": "SIGNAL_TOO_SHORT",
+                                                         "display": False, "spo2": dict(mongo_ok)}))):
+        check(x["spo2"]["spo2"] is None and x["spo2"]["pulseRate"] is None, f"{label}: SpO2 and PR still null")
+
+    # ---- 10c. NISO101 SpO2 check: impossible values and unconfirmed sudden lows -------------
+    def sp_pkt(v, ts, extra=None):
+        pk = epoch(eps[1], ts); pk["admissionId"] = "ADM_TEST_SPO2CHK"
+        pk["spo2"] = {**mongo_ok, "spo2": v, "spo2Data": [v] * 10, **(extra or {})}
+        return VS.process_vitals(pk)
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    t0 = t + 1000
+    seq = [sp_pkt(v, t0 + 60 * i) for i, v in enumerate((97, 98, 97))]
+    check(all(x["spo2"]["spo2"] == v for x, v in zip(seq, (97, 98, 97))), "normal SpO2 is shown unchanged")
+    h1 = sp_pkt(84, t0 + 240)
+    check(h1["spo2"]["spo2"] is None and h1.get("spo2_check") == "SPO2_UNCONFIRMED_LOW"
+          and h1["spo2"]["pulseRate"] == 71, "a sudden low (97 -> 84) is held; PR untouched")
+    c1 = sp_pkt(85, t0 + 300)
+    check(c1["spo2"]["spo2"] == 85 and "spo2_check" not in c1, "the next reading confirms it (85): shown")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    for i, v in enumerate((96, 97, 96)):
+        sp_pkt(v, t0 + 2000 + 60 * i)
+    one = sp_pkt(70, t0 + 2180)
+    back = sp_pkt(96, t0 + 2240)
+    late = sp_pkt(72, t0 + 2300)
+    check(one["spo2"]["spo2"] is None and back["spo2"]["spo2"] == 96 and late["spo2"]["spo2"] is None,
+          "a one-off false low (96 -> 70 -> 96) is never shown, and does not confirm a later low")
+    oor = sp_pkt(127, t0 + 2400)
+    check(oor["spo2"]["spo2"] is None and oor.get("spo2_check") == "SPO2_OUT_OF_RANGE", "SpO2 127 -> null, SPO2_OUT_OF_RANGE")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    srch = sp_pkt(88, t0 + 3000, {"spo2Data": [127] * 30 + [88] * 90})
+    steady = sp_pkt(88, t0 + 3060)
+    check(srch["spo2"]["spo2"] is None and steady["spo2"]["spo2"] == 88,
+          "a low while the device is still searching (127 samples) is held, then shown once confirmed")
+    VS._redis.delete("spo2chk:ADM_TEST_SPO2CHK")
+    first_low = sp_pkt(86, t0 + 4000)
+    check(first_low["spo2"]["spo2"] == 86, "a low with no history and no 127 samples is shown at once")
+    sh = VS._spo2_check({"status": "success", "display": True, "error_code": None, "epochTime": t0 + 5000,
+                         "spo2": {**mongo_ok, "spo2": 140}}, "ADM_TEST_SPO2CHK")
+    check(sh["spo2"]["spo2"] is None and sh["error_code"] is None and sh["display"] is True,
+          "on a shown BP packet the SpO2 check nulls only SpO2: error_code stays null, BP still displayed")
+    VS.SPO2_CHECK = False
+    try:
+        off = sp_pkt(30, t0 + 6000)
+    finally:
+        VS.SPO2_CHECK = True
+    check(off["spo2"]["spo2"] == 30, "EBP_SPO2_CHECK=off switches the SpO2 check off")
+
+    # ---- 12. NISO101 sample rate learned per patient from the device PR ---------------------
+    hrs = [(e, VS._pleth_hr_bpm(e, 200.0)) for e in eps]
+    hrs = [(e, h) for e, h in hrs if h and 45 <= h <= 130]
+
+    def rate_pkt(adm, samples, ts, pr):
+        pk = epoch(samples, ts); pk["admissionId"] = adm
+        pk["spo2"] = {"SPO2": 98, "PR": int(round(pr)), "PR_ALL": [int(round(pr))] * 10} if pr else {"SPO2": 98}
+        return pk
+
+    def at120(e1, e2):                       # two real 200 Hz epochs -> one 36 s packet at 120 Hz
+        return [int(v) for v in V._resample(np.asarray(e1 + e2, float), int(round(len(e1 + e2) * 120 / 200)))]
+    check(len(hrs) >= 8, f"real epochs with a readable pulse rate for the rate tests ({len(hrs)})")
+    tr = t + 20000
+    for adm in ("ADM_RATE_120", "ADM_RATE_200", "ADM_RATE_NOPR", "ADM_RATE_SWITCH"):
+        VS._redis.delete(f"niso101fs:{adm}"); VS.v7_engine.reset(adm)
+    hz = [VS._niso101_rate("ADM_RATE_120", at120(hrs[i][0], hrs[i + 1][0]), rate_pkt("ADM_RATE_120", [], 0, hrs[i][1]), 200)
+          for i in range(0, 8, 2)]
+    st120 = json.loads(VS._redis.get("niso101fs:ADM_RATE_120"))
+    check(hz[:2] == [200, 200] and hz[3] == 120 and st120["fs"] == 120 and st120["n120"] >= 3,
+          f"120 Hz packets whose pleth HR matches the device PR: learned 120 Hz after 3 votes ({hz}, {st120})")
+    hz2 = [VS._niso101_rate("ADM_RATE_200", hrs[i][0], rate_pkt("ADM_RATE_200", [], 0, hrs[i][1]), 200) for i in range(4)]
+    st200 = json.loads(VS._redis.get("niso101fs:ADM_RATE_200"))
+    check(all(h == 200 for h in hz2) and st200["fs"] == 200 and st200["n120"] == 0,
+          f"genuine 200 Hz packets stay at 200 Hz, never voted 120 ({st200})")
+    hz3 = [VS._niso101_rate("ADM_RATE_NOPR", at120(hrs[0][0], hrs[1][0]), rate_pkt("ADM_RATE_NOPR", [], 0, None), 200)
+           for _ in range(4)]
+    check(all(h == 200 for h in hz3) and json.loads(VS._redis.get("niso101fs:ADM_RATE_NOPR"))["fs"] is None,
+          "no device PR: no vote, the firmware rule (200 Hz) is kept")
+    # a running patient anchored at 200 Hz: once 120 Hz is learned the anchor is rebuilt from the SAME cuff
+    s7 = VS.v7_engine.load_state("ADM_RATE_SWITCH")
+    s7.update(anchor_key="cuffX", anchor_s=130.0, anchor_d=85.0, anchor_ts=tr, anchor_f=[0.0] * 5, buf=[[1.0]],
+              alert="HIGH", run=3)
+    VS.v7_engine.save_state("ADM_RATE_SWITCH", s7)
+    VS._redis.setex("niso101fs:ADM_RATE_SWITCH", 3600, json.dumps({"n120": 0, "n200": 0, "fs": None, "used": 200}))
+    for i in range(0, 8, 2):
+        VS._niso101_rate("ADM_RATE_SWITCH", at120(hrs[i][0], hrs[i + 1][0]), rate_pkt("ADM_RATE_SWITCH", [], 0, hrs[i][1]), 200)
+    s7 = VS.v7_engine.load_state("ADM_RATE_SWITCH")
+    check(s7["anchor_key"] == "cuffX" and s7["anchor_s"] == 130.0 and s7["anchor_f"] is None and s7["buf"] == []
+          and s7["alert"] == "" and s7["run"] == 0,
+          "rate change 200 -> 120 Hz on a running patient: anchor features rebuilt, same cuff kept, alert cleared")
+    r_live = VS.process_vitals(rate_pkt("ADM_RATE_120", at120(hrs[0][0], hrs[1][0]), tr + 60, hrs[0][1]))
+    check(r_live is not None and r_live["status"] in ("ignored", "poor_signal", "accumulating"),
+          f"a learned-120 Hz patient goes through process_vitals normally ({r_live and r_live['status']})")
+    VS.NISO101_RATE_AUTO = False
+    try:
+        VS._redis.delete("niso101fs:ADM_RATE_OFF")
+        VS.process_vitals(rate_pkt("ADM_RATE_OFF", at120(hrs[0][0], hrs[1][0]), tr + 120, hrs[0][1]))
+    finally:
+        VS.NISO101_RATE_AUTO = True
+    check(VS._redis.get("niso101fs:ADM_RATE_OFF") is None, "EBP_NISO101_RATE_AUTO=off: no rate learning")
 
     # ---- 6. forced alert: +20 mmHg delta from a fresh cuff --------------------------------
     class _Plus:

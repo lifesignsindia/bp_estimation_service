@@ -214,6 +214,36 @@ case-sensitive match) and stores capital-E `Estimated_*` without showing it.
   error_code it gets `SPO2_INVALID`, `PR_INVALID` or `SPO2_PR_INVALID` (this includes a 15-min
   success/alert packet, whose estimate is then null).
 
+- **BP-only rejections keep SpO2 / PR (since 2026-12-30).** `EPOCH_REJECTED` (v7 beat count /
+  shape / features) and `FLAT_SIGNAL` with `sqi.flat_reason: FEW_PEAKS` (fewer than 5 peaks, which
+  a small movement causes) judge the pleth for BP only. They null the estimated BP as above but
+  keep the device's SpO2 / PR when the device positively marks SpO2 valid (`spo2Error` 0 or
+  `SPO2_VALID`) and PI > 0.5 (`EBP_SPO2_KEEP_MIN_PI`). `FLAT_SIGNAL` with `NO_WAVEFORM`,
+  `POOR_SIGNAL`, every `error` and every device error still null everything. Before, these nulled
+  29% of device-valid NISO101 SpO2 (25 days of prod, 51 patients), so a patient who moved a little
+  got no SpO2.
+
+- **NISO101 SpO2 check (since 2026-12-30).** Every NISO101 packet that still carries a SpO2 value:
+  outside 50-100 (127 = no reading) -> SpO2 `null`, `spo2_check: SPO2_OUT_OF_RANGE`; below 90 AND
+  (a 127 sample in `spo2Data`, i.e. the device still searching, OR more than 6 below the median of
+  the last 3 shown readings) -> held: SpO2 `null`, `spo2_check: SPO2_UNCONFIRMED_LOW`, shown as soon
+  as the next reading confirms it (also suspect-low, within 4, within 5 min). Normal readings are
+  never held; PR and BP are never touched. The `error_code` is set to the reason only when it was
+  null and the packet is not displayed. State: Redis `spo2chk:{adm}`. `EBP_SPO2_CHECK=off` turns it
+  off. Replay of 25 days of prod (both changes): device-valid SpO2 shown 71% -> 94.5%, sudden/false
+  lows shown 265 -> 43, readings off from their neighbours by > 4: 4.4% -> 3.2%.
+
+- **NISO101 sample rate learned per patient (since 2026-12-30).** Firmware V1.10.04.R4 (BerryMed
+  MAC 00:A0:50, ~5,000-6,800 samples a packet) sends 120 Hz but was read at 200 Hz: beats looked
+  1.67x too fast, v7 missed beats (most epochs NO_FEATURES / too few beats) and only 12-14% of its
+  GOOD epochs had a beat rate matching the device PR. Each packet now votes 200 or 120 Hz when its
+  pleth heart rate matches the device pulse rate within 12%; after 3 votes (and twice the other
+  rate's) the patient keeps that rate (Redis `niso101fs:{adm}`). Before that, and with no clear
+  votes, the firmware rule is used (unchanged). When a patient's rate changes, the v7 anchor
+  features are rebuilt from the same cuff (alert cleared). Replay (17 prod/Avera patients): GOOD
+  epochs 36% -> 52%, GOOD epochs matching the device PR ~13% -> ~80%. `EBP_NISO101_RATE_AUTO=off`
+  turns it off. The v7 gate itself (>= 10 beats, corr >= 0.90) is unchanged.
+
 All of it is applied in one place, `process_vitals`.
 
 ## State
@@ -252,7 +282,7 @@ next to `ref:{adm}` so pods and restarts share it.
 - No estimate without a cuff. First alert ~1 h after the cuff. (2026-09-28: the cuff itself is
   now shown as `CALIBRATING` from ~3 min after it, until the first 15-min value.) Alerts latch until a new cuff.
 - Kept as-is, still temporary: the facility gate (`EBP_ALLOWED_FACILITY`, default
-  `CF1315821527` only since 2026-09-05, `CF1315821527,CF199221737` since 2026-09-28, `CF1315821527,CF199221737,CF965742886,CF1094500946` since 2026-10-29; comma-separate to add, empty to disable) and the Mongo
+  `CF1315821527` only since 2026-09-05, `CF1315821527,CF199221737` since 2026-09-28, `CF1315821527,CF199221737,CF965742886,CF1094500946` since 2026-10-29, `CF1315821527,CF199221737,CF965742886,CF1094500946,LSCF021` since 2026-12-28; comma-separate to add, empty to disable) and the Mongo
   shadow sink (`MONGO_SINK_ENABLED`).
 - 2026-09-28 cuff path: `0/0` (or any zero half) is "no reading" and ignored. A non-manual cuff
   within 5 mmHg of the stored reference is a re-send and keeps the stored reference AND its

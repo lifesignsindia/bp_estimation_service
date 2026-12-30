@@ -162,7 +162,7 @@ def run():
         adm_id = payload.get("admissionId", "UNKNOWN")
 
         # ── TEMPORARY FACILITY GATE ───────────────────────────────────────────
-        # Only work for the allowed facilities (CF1315821527, CF199221737, CF965742886, CF1094500946). Any other facility's
+        # Only work for the allowed facilities (CF1315821527, CF199221737, CF965742886 = Apollo Madurai, CF1094500946 = GKNM, LSCF021). Any other facility's
         # packet is dropped here — no parsing, no inference, no output produced.
         # Configurable via EBP_ALLOWED_FACILITY; set it empty to disable. REMOVE
         # after the trial.

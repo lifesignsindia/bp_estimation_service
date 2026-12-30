@@ -37,6 +37,9 @@ Checks
        and device errors still null them
   10c. NISO101 SpO2 check: outside 50-100 -> null; a sudden or still-searching low is held until
        the next reading confirms it; normal readings and PR untouched; EBP_SPO2_CHECK=off
+  12. NISO101 sample rate: real epochs at 120 Hz with a matching PR -> 120 Hz learned after 3 votes;
+      genuine 200 Hz stays 200; no PR -> firmware rule; a rate change rebuilds the anchor from the
+      same cuff; EBP_NISO101_RATE_AUTO=off
   11. change check: closed slots carry change_check (shadow, quiet at baseline); signals past
       the threshold in 2 slots raise it (direction up, 'take a manual cuff') without touching the
       alert; live mode publishes it as alert BP_MAY_HAVE_CHANGED; any new cuff retires it
@@ -417,6 +420,57 @@ def run():
     finally:
         VS.SPO2_CHECK = True
     check(off["spo2"]["spo2"] == 30, "EBP_SPO2_CHECK=off switches the SpO2 check off")
+
+    # ---- 12. NISO101 sample rate learned per patient from the device PR ---------------------
+    hrs = [(e, VS._pleth_hr_bpm(e, 200.0)) for e in eps]
+    hrs = [(e, h) for e, h in hrs if h and 45 <= h <= 130]
+
+    def rate_pkt(adm, samples, ts, pr):
+        pk = epoch(samples, ts); pk["admissionId"] = adm
+        pk["spo2"] = {"SPO2": 98, "PR": int(round(pr)), "PR_ALL": [int(round(pr))] * 10} if pr else {"SPO2": 98}
+        return pk
+
+    def at120(e1, e2):                       # two real 200 Hz epochs -> one 36 s packet at 120 Hz
+        return [int(v) for v in V._resample(np.asarray(e1 + e2, float), int(round(len(e1 + e2) * 120 / 200)))]
+    check(len(hrs) >= 8, f"real epochs with a readable pulse rate for the rate tests ({len(hrs)})")
+    tr = t + 20000
+    for adm in ("ADM_RATE_120", "ADM_RATE_200", "ADM_RATE_NOPR", "ADM_RATE_SWITCH"):
+        VS._redis.delete(f"niso101fs:{adm}"); VS.v7_engine.reset(adm)
+    hz = [VS._niso101_rate("ADM_RATE_120", at120(hrs[i][0], hrs[i + 1][0]), rate_pkt("ADM_RATE_120", [], 0, hrs[i][1]), 200)
+          for i in range(0, 8, 2)]
+    st120 = json.loads(VS._redis.get("niso101fs:ADM_RATE_120"))
+    check(hz[:2] == [200, 200] and hz[3] == 120 and st120["fs"] == 120 and st120["n120"] >= 3,
+          f"120 Hz packets whose pleth HR matches the device PR: learned 120 Hz after 3 votes ({hz}, {st120})")
+    hz2 = [VS._niso101_rate("ADM_RATE_200", hrs[i][0], rate_pkt("ADM_RATE_200", [], 0, hrs[i][1]), 200) for i in range(4)]
+    st200 = json.loads(VS._redis.get("niso101fs:ADM_RATE_200"))
+    check(all(h == 200 for h in hz2) and st200["fs"] == 200 and st200["n120"] == 0,
+          f"genuine 200 Hz packets stay at 200 Hz, never voted 120 ({st200})")
+    hz3 = [VS._niso101_rate("ADM_RATE_NOPR", at120(hrs[0][0], hrs[1][0]), rate_pkt("ADM_RATE_NOPR", [], 0, None), 200)
+           for _ in range(4)]
+    check(all(h == 200 for h in hz3) and json.loads(VS._redis.get("niso101fs:ADM_RATE_NOPR"))["fs"] is None,
+          "no device PR: no vote, the firmware rule (200 Hz) is kept")
+    # a running patient anchored at 200 Hz: once 120 Hz is learned the anchor is rebuilt from the SAME cuff
+    s7 = VS.v7_engine.load_state("ADM_RATE_SWITCH")
+    s7.update(anchor_key="cuffX", anchor_s=130.0, anchor_d=85.0, anchor_ts=tr, anchor_f=[0.0] * 5, buf=[[1.0]],
+              alert="HIGH", run=3)
+    VS.v7_engine.save_state("ADM_RATE_SWITCH", s7)
+    VS._redis.setex("niso101fs:ADM_RATE_SWITCH", 3600, json.dumps({"n120": 0, "n200": 0, "fs": None, "used": 200}))
+    for i in range(0, 8, 2):
+        VS._niso101_rate("ADM_RATE_SWITCH", at120(hrs[i][0], hrs[i + 1][0]), rate_pkt("ADM_RATE_SWITCH", [], 0, hrs[i][1]), 200)
+    s7 = VS.v7_engine.load_state("ADM_RATE_SWITCH")
+    check(s7["anchor_key"] == "cuffX" and s7["anchor_s"] == 130.0 and s7["anchor_f"] is None and s7["buf"] == []
+          and s7["alert"] == "" and s7["run"] == 0,
+          "rate change 200 -> 120 Hz on a running patient: anchor features rebuilt, same cuff kept, alert cleared")
+    r_live = VS.process_vitals(rate_pkt("ADM_RATE_120", at120(hrs[0][0], hrs[1][0]), tr + 60, hrs[0][1]))
+    check(r_live is not None and r_live["status"] in ("ignored", "poor_signal", "accumulating"),
+          f"a learned-120 Hz patient goes through process_vitals normally ({r_live and r_live['status']})")
+    VS.NISO101_RATE_AUTO = False
+    try:
+        VS._redis.delete("niso101fs:ADM_RATE_OFF")
+        VS.process_vitals(rate_pkt("ADM_RATE_OFF", at120(hrs[0][0], hrs[1][0]), tr + 120, hrs[0][1]))
+    finally:
+        VS.NISO101_RATE_AUTO = True
+    check(VS._redis.get("niso101fs:ADM_RATE_OFF") is None, "EBP_NISO101_RATE_AUTO=off: no rate learning")
 
     # ---- 6. forced alert: +20 mmHg delta from a fresh cuff --------------------------------
     class _Plus:

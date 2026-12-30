@@ -233,6 +233,17 @@ case-sensitive match) and stores capital-E `Estimated_*` without showing it.
   off. Replay of 25 days of prod (both changes): device-valid SpO2 shown 71% -> 94.5%, sudden/false
   lows shown 265 -> 43, readings off from their neighbours by > 4: 4.4% -> 3.2%.
 
+- **NISO101 sample rate learned per patient (since 2026-12-30).** Firmware V1.10.04.R4 (BerryMed
+  MAC 00:A0:50, ~5,000-6,800 samples a packet) sends 120 Hz but was read at 200 Hz: beats looked
+  1.67x too fast, v7 missed beats (most epochs NO_FEATURES / too few beats) and only 12-14% of its
+  GOOD epochs had a beat rate matching the device PR. Each packet now votes 200 or 120 Hz when its
+  pleth heart rate matches the device pulse rate within 12%; after 3 votes (and twice the other
+  rate's) the patient keeps that rate (Redis `niso101fs:{adm}`). Before that, and with no clear
+  votes, the firmware rule is used (unchanged). When a patient's rate changes, the v7 anchor
+  features are rebuilt from the same cuff (alert cleared). Replay (17 prod/Avera patients): GOOD
+  epochs 36% -> 52%, GOOD epochs matching the device PR ~13% -> ~80%. `EBP_NISO101_RATE_AUTO=off`
+  turns it off. The v7 gate itself (>= 10 beats, corr >= 0.90) is unchanged.
+
 All of it is applied in one place, `process_vitals`.
 
 ## State

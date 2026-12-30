@@ -368,6 +368,83 @@ def _legacy_hb_glu(model_ready_pleth, age, gender, bmi, adm_id, device_type):
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Main Processing Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
+# ── NISO101 sample rate, learned per patient (2026-12-30) ────────────────────────────────────
+# Prod NISO101 firmware V1.10.04.R4 (BerryMed MAC 00:A0:50, ~5,000-6,800 samples a packet) sends
+# its pleth at 120 Hz, but it was read at 200 Hz, so every beat looked 1.67x too fast (PR 89 ->
+# 148 bpm). v7's 0.4 s beat spacing then missed beats: most epochs failed (NO_FEATURES / too few
+# beats) and only 12-14% of the "GOOD" ones had a beat rate matching the device PR. Checked on 16
+# prod patients (2 days) + Avera: read at 120 Hz the pleth HR matches the device PR (ratio 1.00).
+# Each packet votes for the rate whose pleth heart rate matches the device's own pulse rate within
+# 12% (200 Hz, or 120 Hz = 0.6 x the 200 Hz reading); the patient keeps the rate with >= 3 votes
+# and twice the other's (about 3 clear packets). Until then the firmware rule above (unchanged) is
+# used, so one patient's epochs are never read at a mix of rates; no clear evidence = today's
+# behaviour. Replay: GOOD epochs 35-37% -> 49-59%, GOOD epochs whose
+# beat rate matches the device PR 12-14% -> 77-87%. EBP_NISO101_RATE_AUTO=off turns it off.
+NISO101_RATE_AUTO = os.getenv("EBP_NISO101_RATE_AUTO", "on").strip().lower() not in ("off", "0", "false", "no")
+_RATE_TOL = 0.12
+_RATE_VOTES = 3
+
+
+def _pleth_hr_bpm(raw, fs):
+    """Dominant pulse frequency of a pleth epoch read at fs, in bpm (None if it cannot be read)."""
+    try:
+        x = np.asarray([v for v in raw if isinstance(v, (int, float))], float)
+        if len(x) < fs * 8 or float(np.std(x)) < 1e-6:
+            return None
+        b, a = signal.butter(3, [0.5 / (fs / 2), 4.0 / (fs / 2)], "band")
+        x = signal.filtfilt(b, a, x - x.mean())
+        fr, pw = signal.welch(x, fs=fs, nperseg=min(len(x), int(fs * 16)))
+        m = (fr > 0.6) & (fr < 3.5)
+        return float(60.0 * fr[m][np.argmax(pw[m])]) if m.any() else None
+    except Exception:
+        return None
+
+
+def _niso101_rate(adm_id, raw, json_data, rule_hz):
+    """The rate to read this NISO101 packet at: the patient's learned rate, else rule_hz. When a patient's learned rate changes, the v7 anchor is rebuilt
+    from the same cuff (its features were measured at the old rate)."""
+    sp = json_data.get("spo2") if isinstance(json_data.get("spo2"), dict) else {}
+    pr = next((float(sp[k]) for k in ("pulseRate", "PR") if _num(sp.get(k)) and 30 <= sp[k] <= 220), None)
+    vote = None
+    if pr is not None and not _device_flagged(sp, _PR_ERR_KEYS, _PR_MSG_KEYS):
+        h = _pleth_hr_bpm(raw, 200.0)
+        if h:
+            r = h / pr
+            vote = 200 if abs(r - 1) < _RATE_TOL else 120 if abs(r * 0.6 - 1) < _RATE_TOL else None
+    try:
+        st = json.loads(_redis.get(f"niso101fs:{adm_id}") or "{}")
+    except Exception:
+        st = {}
+    n120, n200, fs, used = st.get("n120", 0), st.get("n200", 0), st.get("fs"), st.get("used")
+    if vote == 120:
+        n120 += 1
+    elif vote == 200:
+        n200 += 1
+    if n120 >= _RATE_VOTES and n120 >= 2 * n200:
+        fs = 120
+    elif n200 >= _RATE_VOTES and n200 >= 2 * n120:
+        fs = 200
+    hz = fs or rule_hz
+    if used is not None and hz != used and fs is not None:
+        # the learned rate differs from the one this patient's epochs were read at: rebuild
+        # the anchor from the same cuff, exactly as a new anchor cuff does
+        s7 = v7_engine.load_state(adm_id)
+        if s7.get("anchor_key") is not None:
+            s7.update(anchor_f=None, buf=[], run=0, hot_run=0, win=[], win_key=None, win_epochs=0,
+                      win_first_ts=None, last_value=None, hist=[], cal_key=None, early_done=False,
+                      ema=None, cbuf=[], cbase=None, alert="", alert_since=None, alert_win=None)
+            v7_engine.save_state(adm_id, s7)
+            print(f"[RATE] adm={adm_id} | NISO101 rate {used} -> {hz} Hz: v7 anchor rebuilt from the same cuff")
+    used = hz
+    try:
+        _redis.setex(f"niso101fs:{adm_id}", cfg.REDIS_REF_TTL,
+                     json.dumps({"n120": n120, "n200": n200, "fs": fs, "used": used}))
+    except Exception as e:
+        print(f"[RATE] adm={adm_id} | state not saved: {e}")
+    print(f"[RATE] adm={adm_id} | pr={pr} vote={vote} votes120={n120} votes200={n200} learned={fs} -> {hz} Hz")
+    return hz
+
+
 def _niso101_pr_from_pr_all(json_data):
     """NISO101 (BerryMed) ONLY: the incoming `spo2` block carries a per-sample pulse-rate
     array under `PR_ALL`. Set `spo2.PR` = mean of the physiologically-plausible
@@ -835,6 +912,8 @@ def _process_vitals(json_data):
         _mac = str(_dev.get("macAddress", "")).strip().upper()
         if _fw.startswith("RI") or (len(raw_pleth) == 2160 and not _mac.startswith("00:A0:50")):
             actual_hz = 120
+        if NISO101_RATE_AUTO:
+            actual_hz = _niso101_rate(adm_id, raw_pleth, json_data, actual_hz)
 
     # 1. Clean and enforce 120Hz
     model_ready_pleth, sqi_info = _preprocess_signal(raw_pleth, actual_hz, 120, device_type)
